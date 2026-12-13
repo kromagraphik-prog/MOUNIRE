@@ -1,0 +1,1298 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+
+const env = process.env;
+const KEY = env.API_KEY || 'change-me';
+const HOOK = env.N8N_WEBHOOK_URL;
+const PORT = env.PORT || 3000;
+const LIMIT = Math.max(1, parseInt(env.MEMORY_LIMIT, 10) || 30);
+const INDEX_FILE = env.INDEX_FILE || '/app/index.html';
+const LOGO = env.LOGO_URL || '';
+const ALERT_DAYS = Math.max(1, parseInt(env.ALERT_DAYS, 10) || 15);
+
+// ---------- authentification : identifiant + mot de passe admin, session signée 30 jours ----------
+const ADMIN_USER = env.ADMIN_USER || 'admin';
+const ADMIN_PASS = env.ADMIN_PASS || 'admin';
+if (!env.ADMIN_PASS) console.warn('ADMIN_PASS non défini dans Coolify : mot de passe par défaut "admin". Changez-le !');
+const AUTH_SECRET = crypto.createHash('sha256').update(ADMIN_USER + ':' + ADMIN_PASS + ':' + (env.SECRET_KEY || 'crm-v3-auth')).digest();
+const sign = pl => crypto.createHmac('sha256', AUTH_SECRET).update(pl).digest('base64url');
+const makeToken = () => { const pl = Buffer.from(JSON.stringify({ u: ADMIN_USER, exp: Date.now() + 30 * 864e5 })).toString('base64url'); return pl + '.' + sign(pl); };
+const tokenUser = t => {
+  if (!t || !t.includes('.')) return null;
+  const [pl, s] = t.split('.');
+  try { if (sign(pl) !== s) return null; const o = JSON.parse(Buffer.from(pl, 'base64url').toString()); return o.exp > Date.now() ? o.u : null; } catch { return null; }
+};
+const cookies = req => Object.fromEntries((req.headers.cookie || '').split(';').map(x => x.trim()).filter(Boolean).map(x => { const i = x.indexOf('='); return [x.slice(0, i), decodeURIComponent(x.slice(i + 1))]; }));
+// Session navigateur (cookie) OU clé API (Bearer / ?key=) pour n8n et LibreChat
+const isAuthed = (req, q) => req.headers.authorization === 'Bearer ' + KEY || q.get('key') === KEY || !!tokenUser(cookies(req).crm_auth);
+
+// Page de connexion (servie tant que l'utilisateur n'est pas connecté)
+const LOGIN_PAGE = () => `<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CRM — Connexion</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400..800&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;display:grid;place-items:center;font-family:"Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-feature-settings:"cv11","ss01";background:linear-gradient(155deg,#07080d 0%,#0c0f1c 55%,#1a1f38 100%);color:#e6e8ee;padding:20px}
+.c{width:100%;max-width:380px;background:#fff;color:#101828;border-radius:20px;padding:36px 32px 30px;box-shadow:0 30px 80px rgba(0,0,0,.5),0 2px 8px rgba(0,0,0,.25)}
+.mark{width:48px;height:48px;border-radius:14px;background:linear-gradient(135deg,#6a63f6,#4f46e5 60%,#4338ca);display:grid;place-items:center;margin:0 auto 16px;color:#fff;box-shadow:0 6px 16px -4px rgba(79,70,229,.55),inset 0 1px 0 rgba(255,255,255,.28)}
+.mark svg{width:22px;height:22px}
+h1{font-size:18px;font-weight:700;text-align:center;letter-spacing:-.02em}
+.su{font-size:13px;color:#5a6678;text-align:center;margin:5px 0 24px}
+label{display:block;font-size:12px;font-weight:600;margin:0 0 5px;color:#101828}
+.iw{position:relative;margin-bottom:14px}
+.iw svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);width:15px;height:15px;color:#98a1b2}
+input{width:100%;padding:10px 12px 10px 34px;border:1px solid #dce0e8;border-radius:10px;font-size:14px;font-family:inherit;background:#f7f8fa;color:#101828;outline:none;transition:border .15s,box-shadow .15s}
+input:focus{border-color:#6462f2;box-shadow:0 0 0 3.5px rgba(99,102,241,.15);background:#fff}
+button{width:100%;padding:11px;border:0;border-radius:10px;background:linear-gradient(180deg,#6664f0,#4f46e5);color:#fff;font-size:14px;font-weight:600;font-family:inherit;cursor:pointer;margin-top:6px;box-shadow:inset 0 1px 0 rgba(255,255,255,.16),0 2px 8px -1px rgba(79,70,229,.5);transition:background .15s,transform .1s}
+button:hover{background:linear-gradient(180deg,#7372f3,#5952ea)}
+button:active{transform:scale(.98)}
+button:disabled{opacity:.6;cursor:default}
+.err{display:none;background:#feefec;color:#d92d20;border:1px solid #f7c8c2;border-radius:10px;padding:9px 12px;font-size:12.5px;margin-bottom:14px}
+.ft{text-align:center;font-size:11.5px;color:#98a1b2;margin-top:18px}
+</style>
+</head>
+<body>
+<form class="c" id="f">
+  <div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
+  <h1>CRM</h1>
+  <div class="su">Connexion sécurisée — espace administrateur</div>
+  <div class="err" id="err"></div>
+  <label for="u">Identifiant</label>
+  <div class="iw"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><input id="u" autocomplete="username" autofocus placeholder="admin"></div>
+  <label for="p">Mot de passe</label>
+  <div class="iw"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg><input id="p" type="password" autocomplete="current-password" placeholder="••••••••"></div>
+  <button id="b">Se connecter</button>
+  <div class="ft">Session valable 30 jours</div>
+</form>
+<script>
+const f=document.getElementById("f"),err=document.getElementById("err"),b=document.getElementById("b");
+f.onsubmit=async ev=>{ev.preventDefault();err.style.display="none";b.disabled=true;b.textContent="Connexion…";try{const r=await fetch("/api/auth/login",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({user:document.getElementById("u").value.trim(),pass:document.getElementById("p").value})});if(r.ok)return void(location.href="/");const j=await r.json().catch(()=>({}));err.textContent=j.error||"Identifiant ou mot de passe incorrect";err.style.display="block"}catch{err.textContent="Connexion impossible — réessayez";err.style.display="block"}b.disabled=false;b.textContent="Se connecter"};
+</script>
+</body>
+</html>`;
+
+// ---------- agent HTTP keep-alive : réutilise les connexions TCP/TLS vers n8n et LibreChat ----------
+let AGENT = null;
+try { const { Agent } = await import('undici'); AGENT = new Agent({ connections: 16, keepAliveTimeout: 60000, keepAliveMaxTimeout: 600000 }); console.log('Agent keep-alive actif'); } catch {}
+const DISPATCH = AGENT ? { dispatcher: AGENT } : {};
+
+// ---------- n8n : détection souple des variables ----------
+const norm = u => { u = (u || '').trim(); if (!u) return ''; if (!/^https?:\/\//i.test(u)) u = 'https://' + u; return u.replace(/\/+$/, '').replace(/\/api\/v1$/i, ''); };
+let hookOrigin = ''; try { hookOrigin = HOOK ? new URL(HOOK).origin : ''; } catch {}
+const N8N_BASE = norm(env.N8N_API_URL || env.N8N_URL || env.N8N_BASE_URL || env.N8N_HOST || env.N8N_INSTANCE_URL || hookOrigin);
+const N8N_KEY = env.N8N_API_KEY || env.N8N_KEY || env.N8N_API_TOKEN || '';
+
+// ---------- base de données : PostgreSQL permanent si POSTGRES_URL, sinon SQLite (volume /data) ----------
+const PGURL = env.POSTGRES_URL || env.DATABASE_URL || env.PG_URL || '';
+let DIALECT = 'sqlite', pool = null, db = null;
+let dataDir = env.DATA_DIR || '/data';
+try { fs.mkdirSync(dataDir, { recursive: true }); fs.accessSync(dataDir, fs.constants.W_OK); } catch { dataDir = './data'; fs.mkdirSync(dataDir, { recursive: true }); }
+const tsStr = d => { const p = n => String(n).padStart(2, '0'); return d.getUTCFullYear() + '-' + p(d.getUTCMonth() + 1) + '-' + p(d.getUTCDate()) + ' ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes()) + ':' + p(d.getUTCSeconds()); };
+if (PGURL) {
+  let pg;
+  try { pg = (await import('pg')).default; } catch { throw new Error('POSTGRES_URL est défini : ajoutez le paquet pg (npm i pg) ou retirez POSTGRES_URL'); }
+  pool = new pg.Pool({ connectionString: PGURL, max: 8, idleTimeoutMillis: 30000, ssl: /sslmode=(require|true)|ssl=true/.test(PGURL) ? { rejectUnauthorized: false } : undefined });
+  DIALECT = 'postgres';
+  let lastErr = null;
+  for (let i = 0; i < 10; i++) {
+    try { await pool.query('SELECT 1'); lastErr = null; break; }
+    catch (e) { lastErr = e; console.error('PostgreSQL injoignable (' + (i + 1) + '/10) : ' + e.message); await new Promise(r => setTimeout(r, 3000)); }
+  }
+  if (lastErr) throw new Error('PostgreSQL injoignable : ' + lastErr.message);
+}
+// opportunities / campaigns / invoices : tables historiques conservées pour compatibilité (plus utilisées par l'UI v3)
+const DDL_COMMON = (T, TS, ID, R) => `
+CREATE TABLE IF NOT EXISTS contacts(id ${ID}, name TEXT, prenom TEXT, email TEXT, phone TEXT, whatsapp TEXT, profile TEXT, vous_etes TEXT, company TEXT, formation TEXT, statut TEXT DEFAULT 'Nouveau', commentaire TEXT, date_inscription TEXT, envois INTEGER DEFAULT 0, folder_id INTEGER, source TEXT, tags TEXT, notes TEXT, created ${TS});
+CREATE TABLE IF NOT EXISTS folders(id ${ID}, name TEXT, created ${TS});
+CREATE TABLE IF NOT EXISTS opportunities(id ${ID}, contact_id INTEGER, title TEXT, value ${R} DEFAULT 0, stage TEXT DEFAULT 'Nouveau', status TEXT DEFAULT 'open', created ${TS}, updated ${TS});
+CREATE TABLE IF NOT EXISTS activities(id ${ID}, contact_id INTEGER, type TEXT, text TEXT, created ${TS});
+CREATE TABLE IF NOT EXISTS tasks(id ${ID}, contact_id INTEGER, title TEXT, due TEXT, done INTEGER DEFAULT 0, created ${TS});
+CREATE TABLE IF NOT EXISTS campaigns(id ${ID}, name TEXT, channel TEXT, budget ${R} DEFAULT 0, created ${TS});
+CREATE TABLE IF NOT EXISTS invoices(id ${ID}, contact_id INTEGER, type TEXT DEFAULT 'devis', number TEXT, items TEXT, tva ${R} DEFAULT 19, total ${R} DEFAULT 0, status TEXT DEFAULT 'brouillon', created ${TS});
+CREATE TABLE IF NOT EXISTS links(id ${ID}, title TEXT, url TEXT, category TEXT);
+CREATE TABLE IF NOT EXISTS webhook_log(id ${ID}, event TEXT, status TEXT, payload TEXT, created ${TS});
+CREATE TABLE IF NOT EXISTS chat_messages(id ${ID}, agent TEXT, session TEXT, role TEXT, content TEXT, created ${TS});
+CREATE INDEX IF NOT EXISTS idx_chat ON chat_messages(agent,session,id);
+CREATE TABLE IF NOT EXISTS trackers(id ${ID}, name TEXT, workflow_id TEXT, workflow_name TEXT, node TEXT, mode TEXT DEFAULT 'items', cols TEXT DEFAULT '[]', lim INTEGER DEFAULT 50, created ${TS});
+CREATE TABLE IF NOT EXISTS tracker_snapshots(id ${ID}, tracker_id INTEGER, kpis TEXT, days TEXT, aggs TEXT, cols TEXT, rows TEXT, total INTEGER DEFAULT 0, created ${TS});
+CREATE INDEX IF NOT EXISTS idx_snap ON tracker_snapshots(tracker_id,id);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS alerts(id ${ID}, contact_id INTEGER, source TEXT DEFAULT 'system', type TEXT, severity TEXT DEFAULT 'info', title TEXT, message TEXT, meta TEXT DEFAULT '{}', dedupe TEXT, status TEXT DEFAULT 'unread', created ${TS});
+CREATE INDEX IF NOT EXISTS idx_alerts ON alerts(status,created);
+CREATE TABLE IF NOT EXISTS audit_log(id ${ID}, contact_id INTEGER, entity TEXT, entity_id INTEGER, action TEXT, detail TEXT, created ${TS});
+CREATE INDEX IF NOT EXISTS idx_audit ON audit_log(contact_id,id);
+CREATE TABLE IF NOT EXISTS contracts(id ${ID}, contact_id INTEGER, name TEXT, type TEXT, insurer TEXT, reference TEXT, premium ${R} DEFAULT 0, start TEXT, expiry TEXT, status TEXT DEFAULT 'actif', notes TEXT, created ${TS});
+CREATE TABLE IF NOT EXISTS payments(id ${ID}, contact_id INTEGER, contract_id INTEGER, label TEXT, amount ${R} DEFAULT 0, due TEXT, paid_at TEXT, status TEXT DEFAULT 'en attente', method TEXT, notes TEXT, created ${TS});
+CREATE INDEX IF NOT EXISTS idx_pay ON payments(status,due);
+`;
+if (pool) {
+  for (const st of DDL_COMMON('pg', 'TIMESTAMPTZ DEFAULT now()', 'SERIAL PRIMARY KEY', 'DOUBLE PRECISION').split(';').filter(s => s.trim())) await pool.query(st);
+} else {
+  db = new DatabaseSync(dataDir + '/crm.db');
+  db.exec('PRAGMA busy_timeout=5000');
+  db.exec(DDL_COMMON('sq', 'TEXT DEFAULT CURRENT_TIMESTAMP', 'INTEGER PRIMARY KEY', 'REAL'));
+}
+try { await (pool ? pool.query('ALTER TABLE activities ADD COLUMN type TEXT') : db.exec('ALTER TABLE activities ADD COLUMN type TEXT')); } catch {}
+try { await (pool ? pool.query('ALTER TABLE alerts ADD COLUMN dedupe TEXT') : db.exec('ALTER TABLE alerts ADD COLUMN dedupe TEXT')); } catch {}
+// Nouveaux champs contact v4 : formation souhaitée, statut de suivi, commentaire libre
+for (const [col, def] of [['formation', 'TEXT'], ['statut', "TEXT DEFAULT 'Nouveau'"], ['commentaire', 'TEXT']]) {
+  try { await (pool ? pool.query('ALTER TABLE contacts ADD COLUMN ' + col + ' ' + def) : db.exec('ALTER TABLE contacts ADD COLUMN ' + col + ' ' + def)); } catch {}
+}
+// Champs contact v4.3 : prénom, WhatsApp, profile, « vous êtes », date d'inscription, envois + dossier de classement
+for (const [col, def] of [['prenom', 'TEXT'], ['whatsapp', 'TEXT'], ['profile', 'TEXT'], ['vous_etes', 'TEXT'], ['date_inscription', 'TEXT'], ['envois', 'INTEGER DEFAULT 0'], ['folder_id', 'INTEGER']]) {
+  try { await (pool ? pool.query('ALTER TABLE contacts ADD COLUMN ' + col + ' ' + def) : db.exec('ALTER TABLE contacts ADD COLUMN ' + col + ' ' + def)); } catch {}
+}
+try { await (pool ? pool.query('CREATE INDEX IF NOT EXISTS idx_cfolder ON contacts(folder_id)') : db.exec('CREATE INDEX IF NOT EXISTS idx_cfolder ON contacts(folder_id)')); } catch {}
+// v4.5 : colonnes personnalisées du tableau contacts (façon Google Sheets) — chaque dossier a ses
+// propres colonnes ; les valeurs saisies sont stockées en JSON dans contacts.custom_data.
+try {
+  await (pool
+    ? pool.query('CREATE TABLE IF NOT EXISTS contact_columns(id SERIAL PRIMARY KEY, folder_id INTEGER, name TEXT, position INTEGER DEFAULT 0, created TIMESTAMPTZ DEFAULT now())')
+    : db.exec("CREATE TABLE IF NOT EXISTS contact_columns(id INTEGER PRIMARY KEY, folder_id INTEGER, name TEXT, position INTEGER DEFAULT 0, created TEXT DEFAULT CURRENT_TIMESTAMP)"));
+} catch {}
+try { await (pool ? pool.query("ALTER TABLE contacts ADD COLUMN custom_data TEXT DEFAULT '{}'") : db.exec("ALTER TABLE contacts ADD COLUMN custom_data TEXT DEFAULT '{}'")); } catch {}
+try { await (pool ? pool.query('CREATE INDEX IF NOT EXISTS idx_ccols ON contact_columns(folder_id)') : db.exec('CREATE INDEX IF NOT EXISTS idx_ccols ON contact_columns(folder_id)')); } catch {}
+
+// Adaptateur : mêmes helpers all/one/run pour SQLite et PostgreSQL (async)
+const pgSql = s => {
+  let max = 0;
+  let out = s.replace(/\?(\d+)/g, (m, n) => { max = Math.max(max, +n); return '$' + n; });
+  return out.replace(/\?/g, () => '$' + (++max));
+};
+const normRows = rows => rows.map(r => { const o = {}; for (const k in r) o[k] = r[k] instanceof Date ? tsStr(r[k]) : r[k]; return o; });
+const all = async (s, ...p) => pool ? normRows((await pool.query(pgSql(s), p)).rows) : db.prepare(s).all(...p);
+const one = async (s, ...p) => (await all(s, ...p))[0];
+const run = async (s, ...p) => {
+  if (!pool) { const r = db.prepare(s).run(...p); return { changes: r.changes, lastInsertRowid: r.lastInsertRowid }; }
+  let q2 = pgSql(s);
+  // la table settings n'a pas de colonne id : pas de RETURNING
+  if (/^insert/i.test(q2.trim()) && !/insert\s+into\s+settings/i.test(q2)) q2 += ' RETURNING id';
+  const r = await pool.query(q2, p);
+  return { changes: r.rowCount, lastInsertRowid: r.rows[0] ? r.rows[0].id : null };
+};
+const F = {
+  contacts: ['name', 'prenom', 'email', 'phone', 'whatsapp', 'profile', 'vous_etes', 'company', 'formation', 'statut', 'commentaire', 'date_inscription', 'envois', 'folder_id', 'source', 'tags', 'notes', 'custom_data'],
+  folders: ['name'],
+  activities: ['contact_id', 'type', 'text'],
+  tasks: ['contact_id', 'title', 'due', 'done'],
+  contracts: ['contact_id', 'name', 'type', 'insurer', 'reference', 'premium', 'start', 'expiry', 'status', 'notes'],
+  payments: ['contact_id', 'contract_id', 'label', 'amount', 'due', 'paid_at', 'status', 'method', 'notes'],
+  links: ['title', 'url', 'category'],
+  trackers: ['name', 'workflow_id', 'workflow_name', 'node', 'mode', 'cols', 'lim']
+};
+const FA = { ...F, alerts: ['contact_id', 'source', 'type', 'severity', 'title', 'message', 'meta', 'dedupe', 'status'] };
+const HAS = ['activities', 'tasks', 'contracts', 'payments'];
+
+// ---------- cache Redis optionnel (accélère le dashboard n8n ; la persistance reste en SQL) ----------
+let RC = null;
+if (env.REDIS_URL) {
+  try { const { createClient } = await import('redis'); RC = createClient({ url: env.REDIS_URL }); RC.on('error', () => {}); await RC.connect(); console.log('Redis connecté : ' + env.REDIS_URL); }
+  catch (e) { console.warn('Redis non disponible : ' + e.message); RC = null; }
+}
+const TTL = Math.max(5, parseInt(env.REDIS_TTL, 10) || 30);
+// Cache mémoire + stale-while-revalidate : dès qu'une valeur (même périmée) existe, elle est servie
+// instantanément et rafraîchie en arrière-plan — plus d'attente devant n8n, tout reste fluide
+const MC = new Map();
+const cached = async (key, ttl, fn) => {
+  const h = MC.get(key);
+  if (h && h.e > Date.now()) return h.v;
+  const load = async () => {
+    let v;
+    if (!RC) v = await fn();
+    else {
+      try { const r = await RC.get(key); if (r) v = JSON.parse(r); } catch {}
+      if (v === undefined) { v = await fn(); try { await RC.set(key, JSON.stringify(v), { EX: ttl }); } catch {} }
+    }
+    MC.set(key, { v, e: Date.now() + ttl * 1000 });
+    if (MC.size > 300) MC.delete(MC.keys().next().value);
+    return v;
+  };
+  if (h) {
+    if (h.busy) return h.v; // rafraîchissement déjà en cours : servir la valeur existante
+    h.busy = true;
+    load().catch(() => {}).finally(() => { const c = MC.get(key); if (c) c.busy = false; });
+    return h.v;
+  }
+  return load();
+};
+
+// ---------- webhook sortant CRM -> n8n ----------
+const post = async body => { try { const r = await fetch(HOOK, { method: 'POST', headers: { 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(10000), ...DISPATCH }); return r.ok ? 'ok' : 'erreur ' + r.status; } catch { return 'échec'; } };
+const emit = async (event, data) => {
+  try {
+    const body = JSON.stringify({ event, data, at: new Date().toISOString() });
+    const st = HOOK ? await post(body) : 'non configuré';
+    await run('INSERT INTO webhook_log(event,status,payload) VALUES(?,?,?)', event, st, body);
+    const m = await one('SELECT MAX(id) m FROM webhook_log');
+    if (m && m.m > 500) await run('DELETE FROM webhook_log WHERE id < ?', m.m - 500);
+  } catch (e) { console.error('webhook_log : ' + e.message); }
+};
+const act = async (cid, type, text) => { if (cid) await run('INSERT INTO activities(contact_id,type,text) VALUES(?,?,?)', cid, type, text); };
+// Journal d'actions : alimente l'historique complet de la fiche contact
+const audit = (contact_id, entity, entity_id, action, detail) => run('INSERT INTO audit_log(contact_id,entity,entity_id,action,detail) VALUES(?,?,?,?,?)', contact_id, entity, entity_id, action, String(detail || '').slice(0, 200));
+// Réglages sauvegardés en base (consignes du chatbot, adresse du chatbot, token du webhook formulaire)
+const setSetting = (k, v) => run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', k, String(v ?? ''));
+const getSetting = async k => (await one('SELECT value FROM settings WHERE key=?', k))?.value;
+const hookToken = async () => { let t = await getSetting('contact_hook_token'); if (!t) { t = crypto.randomBytes(16).toString('hex'); await setSetting('contact_hook_token', t); } return t; };
+// Token du webhook ALERTES : les workflows n8n poussent leurs alertes via /api/hooks/alerts/<token> (affiché dans Paramètres)
+const alertToken = async () => { let t = await getSetting('alert_hook_token'); if (!t) { t = crypto.randomBytes(16).toString('hex'); await setSetting('alert_hook_token', t); } return t; };
+const prep = b => { const o = { ...b }; if (o.cols !== undefined && typeof o.cols !== 'string') o.cols = JSON.stringify(o.cols); return o; };
+const insert = async (t, b) => {
+  b = prep(b);
+  const k = FA[t].filter(f => b[f] !== undefined);
+  if (pool) return (await all(`INSERT INTO ${t}(${k.join(',')}) VALUES(${k.map(() => '?').join(',')}) RETURNING *`, ...k.map(f => b[f])))[0];
+  const r = await run(`INSERT INTO ${t}(${k.join(',')}) VALUES(${k.map(() => '?').join(',')})`, ...k.map(f => b[f]));
+  return one(`SELECT * FROM ${t} WHERE id=?`, r.lastInsertRowid);
+};
+const update = async (t, id, b) => {
+  b = prep(b);
+  const k = FA[t].filter(f => b[f] !== undefined);
+  if (k.length) await run(`UPDATE ${t} SET ${k.map(f => f + '=?').join(',')} WHERE id=?`, ...k.map(f => b[f]), id);
+  return one(`SELECT * FROM ${t} WHERE id=?`, id);
+};
+// v4.6 : normalise une date venue d'une feuille Google Sheets / CSV (« 12/05/2024 » → « 2024-05-12 »)
+const nDate = v => {
+  const s = String(v).trim();
+  let m = s.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})$/);
+  if (m) { let y = m[3]; if (y.length === 2) y = '20' + y; return y + '-' + m[2].padStart(2, '0') + '-' + m[1].padStart(2, '0'); }
+  m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  return m ? m[1] + '-' + m[2].padStart(2, '0') + '-' + m[3].padStart(2, '0') : s.slice(0, 30);
+};
+
+// ---------- client n8n ----------
+const n8nErr = (m, code = 502) => Object.assign(new Error(m), { code });
+const n8n = async (path, params = {}) => {
+  if (!N8N_BASE || !N8N_KEY) throw n8nErr('n8n non configuré : définis N8N_URL et N8N_API_KEY dans Coolify', 400);
+  const u = new URL(N8N_BASE + '/api/v1' + path);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null && v !== '') u.searchParams.set(k, v);
+  let r;
+  try { r = await fetch(u, { headers: { 'X-N8N-API-KEY': N8N_KEY, accept: 'application/json' }, signal: AbortSignal.timeout(45000), ...DISPATCH }); }
+  catch (e) { throw n8nErr('n8n injoignable (' + (e.cause?.code || e.message) + ')'); }
+  const t = await r.text();
+  if (!r.ok) throw n8nErr('n8n ' + r.status + ' — ' + t.slice(0, 180));
+  try { return JSON.parse(t); } catch { throw n8nErr('Réponse n8n invalide'); }
+};
+const pages = async (path, params, max = 1000) => {
+  const out = []; let cursor;
+  do { const j = await n8n(path, { ...params, cursor }); out.push(...(j.data || [])); cursor = j.nextCursor; } while (cursor && out.length < max);
+  return out;
+};
+const unflat = s => {
+  try {
+    const a = JSON.parse(s); if (!Array.isArray(a)) return a;
+    const seen = new Map();
+    const rev = i => {
+      if (seen.has(i)) return seen.get(i);
+      const v = a[i];
+      if (v && typeof v === 'object') { const o = Array.isArray(v) ? [] : {}; seen.set(i, o); for (const k in v) { const x = v[k]; o[k] = typeof x === 'string' ? rev(+x) : x; } return o; }
+      return v;
+    };
+    return rev(0);
+  } catch { return null; }
+};
+const runData = ex => { let d = ex.data; if (typeof d === 'string') d = unflat(d); return d?.resultData?.runData || null; };
+const execError = ex => { let d = ex.data; if (typeof d === 'string') d = unflat(d); const e = d?.resultData?.error; return e ? (e.message || String(e)) : null; };
+const nodeItems = (rd, node) => { const out = []; for (const r of rd?.[node] || []) for (const br of r?.data?.main || []) for (const it of br || []) out.push(it?.json ?? {}); return out; };
+const status = ex => ex.status || (ex.finished ? 'success' : 'error');
+const meta = ex => ({ id: ex.id, workflowId: ex.workflowId, status: status(ex), mode: ex.mode, startedAt: ex.startedAt, stoppedAt: ex.stoppedAt, ms: ex.stoppedAt && ex.startedAt ? new Date(ex.stoppedAt) - new Date(ex.startedAt) : null });
+const flat = (o, pfx = '', m = {}) => { for (const k in o) { const v = o[k]; const p = pfx ? pfx + '.' + k : k; if (v && typeof v === 'object' && !Array.isArray(v)) flat(v, p, m); else if (Array.isArray(v)) m[p] = v.length ? flat(v[0], p + '[]', {}) && v.length + ' élément(s)' : '[]'; else m[p] = v; } return m; };
+const show = v => (v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : v);
+const day = d => (d ? new Date(d).toISOString().slice(0, 10) : '');
+const lastDays = n => { const o = []; for (let i = n - 1; i >= 0; i--) o.push(new Date(Date.now() - i * 864e5).toISOString().slice(0, 10)); return o; };
+
+const overview = async () => {
+  const [wf, ex] = await Promise.all([pages('/workflows', { limit: 250 }, 250), pages('/executions', { limit: 250 }, 300)]);
+  const S = {}; const D = Object.fromEntries(lastDays(14).map(d => [d, { d, ok: 0, err: 0 }]));
+  for (const x of ex) {
+    const w = (S[x.workflowId] ||= { total: 0, success: 0, error: 0, last: null, lastStatus: null, ms: 0, n: 0 });
+    const st = status(x); w.total++;
+    if (st === 'success') w.success++; else if (['error', 'crashed', 'failed'].includes(st)) w.error++;
+    if (!w.last) { w.last = x.startedAt; w.lastStatus = st; }
+    const m = meta(x); if (m.ms != null) { w.ms += m.ms; w.n++; }
+    const dd = D[day(x.startedAt)]; if (dd) { if (st === 'success') dd.ok++; else if (['error', 'crashed', 'failed'].includes(st)) dd.err++; }
+  }
+  const workflows = wf.map(w => { const s = S[w.id] || { total: 0, success: 0, error: 0 }; return { id: w.id, name: w.name, active: !!w.active, tags: (w.tags || []).map(t => t.name), updatedAt: w.updatedAt, ...s, avgMs: s.n ? Math.round(s.ms / s.n) : null }; });
+  workflows.sort((a, b) => (b.active - a.active) || String(b.last || '').localeCompare(String(a.last || '')));
+  return { workflows, days: Object.values(D), executions: ex.length, host: N8N_BASE.replace(/^https?:\/\//, '') };
+};
+
+const schema = async wid => {
+  const ex = (await n8n('/executions', { workflowId: wid, includeData: 'true', limit: 8 })).data || [];
+  const nodes = {};
+  for (const x of ex) {
+    const rd = runData(x); if (!rd) continue;
+    for (const name of Object.keys(rd)) {
+      const items = nodeItems(rd, name); const n = (nodes[name] ||= { count: 0, paths: {} });
+      n.count = Math.max(n.count, items.length);
+      for (const it of items.slice(0, 25)) { const f = flat(it); for (const p of Object.keys(f)) { if (Object.keys(n.paths).length > 250 && !(p in n.paths)) continue; if (!(p in n.paths) || n.paths[p] === '') n.paths[p] = show(f[p]); } }
+    }
+  }
+  for (const n of Object.values(nodes)) n.paths = Object.entries(n.paths).map(([path, sample]) => ({ path, sample: String(sample).slice(0, 80) }));
+  return { nodes, sampled: ex.length };
+};
+
+// Nombre d'éléments détectés pour chaque node du workflow (dernières exécutions avec données)
+const nodeStats = async wid => {
+  const ex = (await n8n('/executions', { workflowId: wid, includeData: 'true', limit: 12 })).data || [];
+  const nodes = {};
+  for (const x of ex) {
+    const rd = runData(x); if (!rd) continue;
+    for (const name of Object.keys(rd)) {
+      const items = nodeItems(rd, name);
+      const n = (nodes[name] ||= { count: items.length, runs: 0, max: 0, sum: 0, errors: 0, lastError: null });
+      n.runs++; n.count = items.length; n.max = Math.max(n.max, items.length); n.sum += items.length;
+      const err = (rd[name].find(e2 => e2.error) || {}).error;
+      if (err) { n.errors++; if (!n.lastError) n.lastError = err.message || String(err); }
+    }
+  }
+  const list = Object.entries(nodes).map(([name, n]) => ({ name, count: n.count, runs: n.runs, max: n.max, avg: n.runs ? Math.round(n.sum / n.runs * 10) / 10 : 0, errors: n.errors, lastError: n.lastError })).sort((a, b) => b.runs - a.runs || a.name.localeCompare(b.name));
+  return { nodes: list, sampled: ex.length };
+};
+
+// Résumé rapide d'un workflow pour le choix de suivi : compteurs + output de la dernière exécution réussie
+// Les 2 appels n8n partent en parallèle (Promise.allSettled) et la donnée lourde (includeData) est limitée à 2 exécutions
+const wfSummary = async wid => {
+  const ov = await cached('n8n:ov:' + N8N_BASE, TTL, overview);
+  const w = (ov.workflows || []).find(x => String(x.id) === String(wid)) || {};
+  const [exsR, wdR] = await Promise.allSettled([
+    n8n('/executions', { workflowId: wid, limit: 10 }),
+    n8n('/executions', { workflowId: wid, includeData: 'true', limit: 2 })
+  ]);
+  const exs = exsR.status === 'fulfilled' ? exsR.value.data || [] : [];
+  const withData = wdR.status === 'fulfilled' ? wdR.value.data || [] : [];
+  const last = withData.find(x => status(x) === 'success') || withData[0] || null;
+  let output = null;
+  if (last) {
+    const rd = runData(last);
+    if (rd) {
+      let node = null, items = [];
+      for (const name of Object.keys(rd)) { const it = nodeItems(rd, name); if (it.length) { node = name; items = it; } }
+      const fields = {};
+      for (const it of items.slice(0, 25)) { const f = flat(it); for (const p of Object.keys(f)) { if (Object.keys(fields).length >= 40 && !(p in fields)) continue; if (!(p in fields) || fields[p] === '') fields[p] = show(f[p]); } }
+      const topPaths = Object.keys(fields).slice(0, 6);
+      output = {
+        node, executionId: last.id, status: status(last), startedAt: last.startedAt, error: execError(last), count: items.length,
+        fields: Object.entries(fields).slice(0, 40).map(([path, sample]) => ({ path, sample: String(sample).slice(0, 60) })),
+        rows: items.slice(0, 5).map(it => { const f2 = flat(it); const o2 = {}; for (const p of topPaths) o2[p] = String(show(f2[p])).slice(0, 60); return o2; })
+      };
+    }
+  }
+  return { workflow: { id: String(w.id ?? wid), name: w.name || '', active: !!w.active }, total: w.total || 0, success: w.success || 0, errors: w.error || 0, avgMs: w.avgMs ?? null, last: w.last || null, executions: exs.slice(0, 10).map(meta), output };
+};
+
+// Sortie (output) du workflow : dernière exécution réussie, liste des nœuds producteurs + lignes aplaties lisibles
+// Affichée sur le tableau de bord du workflow et sur l'onglet de suivi — « je veux voir la sortie, pas que les exécutions »
+const wfOutput = async (wid, nodeWanted) => {
+  const ex = (await n8n('/executions', { workflowId: wid, includeData: 'true', limit: 5 })).data || [];
+  const last = ex.find(x => status(x) === 'success') || ex[0] || null;
+  if (!last) return { execution: null };
+  const rd = runData(last);
+  const nodes = rd ? Object.keys(rd).map(name => { const it = nodeItems(rd, name); const err = (rd[name].find(x2 => x2.error) || {}).error; return { name, count: it.length, error: err ? String(err.message || err).slice(0, 160) : null }; }) : [];
+  let node = (nodeWanted && nodes.some(n2 => n2.name === nodeWanted)) ? nodeWanted : null;
+  if (!node) for (const n2 of nodes) if (n2.count > 0) node = n2.name; // le DERNIER nœud producteur = sortie finale du workflow
+  const items = node ? nodeItems(rd, node) : [];
+  const flatItems = items.slice(0, 60).map(it => flat(it));
+  const keys = [];
+  for (const f of flatItems) { for (const k of Object.keys(f)) { if (keys.length >= 12) break; if (!keys.includes(k)) keys.push(k); } if (keys.length >= 12) break; }
+  const rows = flatItems.map(f => keys.map(k => { const v = f[k]; return String(v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : v).slice(0, 200); }));
+  return { execution: { id: last.id, status: status(last), startedAt: last.startedAt, ms: meta(last).ms }, nodes, node, keys, rows, total: items.length, error: execError(last), noData: !rd };
+};
+
+const trackerData = async t => {
+  const cols = JSON.parse(t.cols || '[]');
+  const ex = (await n8n('/executions', { workflowId: t.workflow_id, includeData: 'true', limit: Math.min(100, t.lim || 50) })).data || [];
+  const rows = []; const K = { execs: 0, success: 0, error: 0, items: 0 }; const D = Object.fromEntries(lastDays(14).map(d => [d, { d, ok: 0, err: 0 }]));
+  for (const x of ex) {
+    const m = meta(x), rd = runData(x), items = rd ? nodeItems(rd, t.node) : [];
+    K.execs++; K.items += items.length;
+    const bad = ['error', 'crashed', 'failed'].includes(m.status);
+    if (m.status === 'success') K.success++; else if (bad) K.error++;
+    const dd = D[day(m.startedAt)]; if (dd) { if (m.status === 'success') dd.ok++; else if (bad) dd.err++; }
+    const base = { id: m.id, at: m.startedAt, st: m.status, ms: m.ms };
+    if (t.mode === 'runs') rows.push({ ...base, n: items.length, v: cols.map(c => show(getPath(items[0] || {}, c.path))) });
+    else for (const it of items) rows.push({ ...base, v: cols.map(c => show(getPath(it, c.path))) });
+  }
+  const aggs = cols.map((c, i) => {
+    const vals = rows.map(r => r.v[i]);
+    if (c.agg === 'sum') return { type: 'sum', value: vals.reduce((a, v) => a + (parseFloat(v) || 0), 0) };
+    if (c.agg === 'avg') { const n = vals.map(parseFloat).filter(x => !isNaN(x)); return { type: 'avg', value: n.length ? n.reduce((a, b) => a + b, 0) / n.length : 0 }; }
+    if (c.agg === 'count') return { type: 'count', value: vals.filter(v => v !== '').length };
+    if (c.agg === 'group') { const g = {}; for (const v of vals) if (v !== '') g[v] = (g[v] || 0) + 1; return { type: 'group', values: Object.entries(g).sort((a, b) => b[1] - a[1]).slice(0, 8) }; }
+    return null;
+  });
+  return { kpis: K, cols, rows: rows.slice(0, 3000), total: rows.length, aggs, days: Object.values(D) };
+};
+const getPath = (o, p) => p.split('.').reduce((a, k) => (a == null ? a : (/^\[\d+\]$/.test(k) ? a[+k.slice(1, -1)] : a[k])), o);
+
+// Liste courte des workflows (choix de suivi) — partagée entre la route et le préchauffage du cache
+const workflowsList = async () => (await pages('/workflows', { limit: 250 }, 1000)).map(w => ({ id: w.id, name: w.name, active: !!w.active })).sort((a, c) => a.name.localeCompare(c.name));
+
+// Conservation des statistiques d'exécution et des résultats du node (archivage en base)
+const saveSnapshot = async (t, d) => {
+  await run('INSERT INTO tracker_snapshots(tracker_id,kpis,days,aggs,cols,rows,total) VALUES(?,?,?,?,?,?,?)', t.id, JSON.stringify(d.kpis), JSON.stringify(d.days), JSON.stringify(d.aggs), JSON.stringify(d.cols), JSON.stringify(d.rows.slice(0, 500)), d.total);
+  const m = await one('SELECT MAX(id) m FROM tracker_snapshots WHERE tracker_id=?', t.id);
+  if (m) await run('DELETE FROM tracker_snapshots WHERE tracker_id=? AND id < ?', t.id, m.m - 40);
+};
+const snapAge = s => s ? Date.now() - new Date(String(s).includes('T') ? s : String(s).replace(' ', 'T') + 'Z').getTime() : Infinity;
+const TB = new Set(); // rafraîchissements de suivis déjà en cours (anti-doublons)
+
+// ---------- alertes & notifications ----------
+const todayStr = () => new Date().toISOString().slice(0, 10);
+const addDays = n => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
+const notify = async a => {
+  if (a.dedupe) { const ex = await one('SELECT id FROM alerts WHERE dedupe=? AND status != ?', a.dedupe, 'resolved'); if (ex) return null; }
+  const d = await insert('alerts', { contact_id: a.contact_id || null, source: a.source || 'system', type: a.type || 'info', severity: a.severity || 'info', title: a.title, message: a.message || '', meta: JSON.stringify(a.meta || {}), dedupe: a.dedupe || null, status: 'unread' });
+  emit('alert.created', d);
+  return d;
+};
+// Détection automatique : tâches à échéance, contrats qui expirent, retards de paiement
+const scanAlerts = async () => {
+  const T = todayStr(), until = addDays(ALERT_DAYS);
+  for (const t of await all('SELECT id,contact_id,title,due FROM tasks WHERE done=0 AND due IS NOT NULL AND due<=?', T))
+    await notify({ contact_id: t.contact_id, source: 'system', type: 'task', severity: 'warning', title: 'Tâche à échéance : ' + t.title, message: 'Prévue le ' + t.due, meta: { task_id: t.id }, dedupe: 'task:' + t.id + ':' + t.due });
+  for (const c of await all("SELECT id,contact_id,name,expiry FROM contracts WHERE status='actif' AND expiry IS NOT NULL AND expiry<=?", until)) {
+    const exp = c.expiry <= T;
+    await notify({ contact_id: c.contact_id, source: 'system', type: 'contract', severity: exp ? 'critical' : 'warning', title: (exp ? 'Contrat expiré : ' : 'Contrat à expiration : ') + c.name, message: 'Échéance ' + c.expiry, meta: { contract_id: c.id }, dedupe: 'contract:' + c.id + ':' + c.expiry });
+  }
+  for (const p of await all("SELECT id,contact_id,label,amount,due FROM payments WHERE status NOT IN ('payé','annulé') AND due IS NOT NULL AND due<?", T))
+    await notify({ contact_id: p.contact_id, source: 'system', type: 'payment', severity: 'critical', title: 'Retard de paiement : ' + p.label, message: 'Échéance dépassée depuis le ' + p.due, meta: { payment_id: p.id }, dedupe: 'payment:' + p.id + ':' + p.due });
+};
+let lastScan = 0;
+const maybeScan = async () => { if (Date.now() - lastScan < 60000) return; lastScan = Date.now(); try { await scanAlerts(); } catch (e) { console.error('scanAlerts : ' + e.message); } };
+const unreadCount = async () => (await one('SELECT COUNT(*) n FROM alerts WHERE status=\'unread\'')).n;
+
+// ---------- OpenAPI pour LibreChat ----------
+const spec = base => {
+  const S = { type: 'string' }, N = { type: 'number' }, I = { type: 'integer' };
+  const body = p => ({ required: true, content: { 'application/json': { schema: { type: 'object', properties: p } } } });
+  const idp = [{ name: 'id', in: 'path', required: true, schema: I }];
+  const op = (id, summary, x = {}) => ({ operationId: id, summary, responses: { 200: { description: 'ok' } }, ...x });
+  const paths = {};
+  const res = (path, Name, props) => {
+    paths['/api/' + path] = { get: op('list' + Name, 'Lister ' + path, { parameters: [{ name: 'contact_id', in: 'query', schema: I }, { name: 'q', in: 'query', schema: S }] }), post: op('create' + Name, 'Créer ' + path, { requestBody: body(props) }) };
+    paths['/api/' + path + '/{id}'] = { put: op('update' + Name, 'Modifier ' + path, { parameters: idp, requestBody: body(props) }) };
+  };
+  res('contacts', 'Contacts', { name: S, prenom: S, email: S, phone: S, whatsapp: S, profile: S, vous_etes: S, company: S, formation: S, statut: S, commentaire: S, date_inscription: S, envois: I, folder_id: I, source: S, tags: S, notes: S, custom_data: S });
+  res('tasks', 'Tasks', { contact_id: I, title: S, due: { type: 'string', description: 'YYYY-MM-DD' }, done: I });
+  res('activities', 'Activities', { contact_id: I, type: { type: 'string', description: 'Note|Appel|WhatsApp|Email|RDV' }, text: S });
+  res('contracts', 'Contracts', { contact_id: I, name: S, type: S, insurer: S, reference: S, premium: N, start: S, expiry: S, status: { type: 'string', description: 'actif|suspendu|terminé' }, notes: S });
+  res('payments', 'Payments', { contact_id: I, contract_id: I, label: S, amount: N, due: { type: 'string', description: 'YYYY-MM-DD' }, status: { type: 'string', description: 'en attente|payé|annulé' }, method: S, notes: S });
+  paths['/api/leads'] = { post: op('createLead', 'Créer ou mettre à jour un contact (lead)', { requestBody: body({ name: S, email: S, phone: S, company: S, source: S }) }) };
+  paths['/api/hooks/alert'] = { post: op('pushAlert', 'Créer une alerte dans le CRM (échec de workflow, retard de paiement, échéance…)', { requestBody: body({ title: S, message: S, severity: { type: 'string', description: 'info|warning|critical' }, contact_id: I, contact_email: S, contact_phone: S }) }) };
+  paths['/api/alerts'] = { get: op('listAlerts', 'Lister les alertes et notifications') };
+  paths['/api/stats'] = { get: op('getStats', 'Compteurs du CRM : contacts, tâches dues, alertes non lues, contrats à échéance, retards de paiement') };
+  return { openapi: '3.0.0', info: { title: 'CRM', version: '3.0.0' }, servers: [{ url: base }], paths, components: { securitySchemes: { k: { type: 'http', scheme: 'bearer' } } }, security: [{ k: [] }] };
+};
+
+// ---------- chat / mémoire ----------
+const resolve = async (a, s) => { if (s && s !== 'current') return s; const r = await one('SELECT session FROM chat_messages WHERE agent=? ORDER BY id DESC LIMIT 1', a); return r ? r.session : 'main'; };
+const hist = async (a, s, n) => { const rows = await all('SELECT id,role,content,created FROM chat_messages WHERE agent=? AND session=? ORDER BY id DESC LIMIT ?', a, s, n); rows.reverse(); return rows; };
+const addMsg = (a, s, r, c) => run('INSERT INTO chat_messages(agent,session,role,content) VALUES(?,?,?,?)', a, s, r, c);
+
+const readJson = async req => { let s = ''; for await (const c of req) s += c; try { return JSON.parse(s || '{}'); } catch { return {}; } };
+
+// ---------- MCP CRM (Model Context Protocol) : vos agents IA lisent et modifient le CRM ----------
+// Endpoint : POST /mcp?token=API_KEY  (JSON-RPC 2.0, transport « streamable HTTP » sans état)
+const MCP_TOOLS = [
+  ['list_contacts', 'Lister ou rechercher les contacts du CRM (nom, prénom, email, téléphone, WhatsApp, profile, entreprise, formation, statut, commentaire) — filtre possible par dossier', { type: 'object', properties: { q: { type: 'string', description: 'recherche libre (nom, email, téléphone, formation…)' }, folder_id: { type: 'integer', description: 'ne montrer que les contacts de ce dossier' }, limit: { type: 'integer', description: 'nombre max de résultats (défaut 20)' } } }],
+  ['get_contact', 'Lire la fiche complète d\'un contact : infos, tâches, alertes, contrats', { type: 'object', properties: { id: { type: 'integer', description: 'id du contact' } }, required: ['id'] }],
+  ['create_contact', 'Créer un contact dans le CRM (dossier de classement possible)', { type: 'object', properties: { name: { type: 'string' }, prenom: { type: 'string' }, email: { type: 'string' }, phone: { type: 'string' }, whatsapp: { type: 'string' }, profile: { type: 'string' }, vous_etes: { type: 'string', description: 'Particulier|Entreprise|Étudiant|Salarié…' }, company: { type: 'string', description: 'nom de l\'entreprise' }, formation: { type: 'string', description: 'formation souhaitée' }, statut: { type: 'string', description: 'Nouveau|Contacté|Qualifié|Client|Perdu' }, commentaire: { type: 'string' }, date_inscription: { type: 'string', description: 'date YYYY-MM-DD' }, envois: { type: 'integer' }, folder_id: { type: 'integer', description: 'id du dossier' }, folder: { type: 'string', description: 'nom du dossier (créé au besoin)' }, source: { type: 'string' }, tags: { type: 'string' } } }],
+  ['update_contact', 'Modifier un contact existant (nom, prénom, email, téléphone, WhatsApp, profile, « vous êtes », entreprise, formation, statut, commentaire, dossier…)', { type: 'object', properties: { id: { type: 'integer' }, name: { type: 'string' }, prenom: { type: 'string' }, email: { type: 'string' }, phone: { type: 'string' }, whatsapp: { type: 'string' }, profile: { type: 'string' }, vous_etes: { type: 'string' }, company: { type: 'string' }, formation: { type: 'string' }, statut: { type: 'string' }, commentaire: { type: 'string' }, date_inscription: { type: 'string', description: 'date YYYY-MM-DD' }, envois: { type: 'integer' }, folder_id: { type: 'integer', description: 'id du dossier de classement' }, folder: { type: 'string', description: 'nom du dossier (créé au besoin)' }, notes: { type: 'string' } }, required: ['id'] }],
+  ['add_note', 'Ajouter une note / activité à la fiche d\'un contact (appel, WhatsApp, RDV, remarque…)', { type: 'object', properties: { contact_id: { type: 'integer' }, text: { type: 'string' }, type: { type: 'string', description: 'Note|Appel|WhatsApp|Email|RDV (défaut Note)' } }, required: ['contact_id', 'text'] }],
+  ['list_tasks', 'Lister les tâches (filtre possible par contact)', { type: 'object', properties: { contact_id: { type: 'integer' }, limit: { type: 'integer' } } }],
+  ['create_task', 'Créer une tâche (éventuellement liée à un contact)', { type: 'object', properties: { contact_id: { type: 'integer' }, title: { type: 'string' }, due: { type: 'string', description: 'date YYYY-MM-DD' } }, required: ['title'] }],
+  ['update_task', 'Modifier une tâche : la marquer terminée (done), changer le titre ou la date', { type: 'object', properties: { id: { type: 'integer' }, title: { type: 'string' }, due: { type: 'string' }, done: { type: 'boolean' } }, required: ['id'] }],
+  ['list_contracts', 'Lister les contrats (filtre possible par contact)', { type: 'object', properties: { contact_id: { type: 'integer' }, limit: { type: 'integer' } } }],
+  ['list_payments', 'Lister les paiements (filtre possible par contact)', { type: 'object', properties: { contact_id: { type: 'integer' }, limit: { type: 'integer' } } }],
+  ['create_alert', 'Créer une alerte dans le CRM (échec de workflow, retard, échéance, suivi client…)', { type: 'object', properties: { title: { type: 'string' }, message: { type: 'string' }, severity: { type: 'string', description: 'info|warning|critical' }, contact_id: { type: 'integer' }, contact_email: { type: 'string' }, contact_phone: { type: 'string' }, type: { type: 'string' }, dedupe: { type: 'string', description: 'clé anti-doublon' } }, required: ['title'] }],
+  ['list_alerts', 'Lister les alertes (filtres status : unread|read|resolved, severity : info|warning|critical)', { type: 'object', properties: { status: { type: 'string' }, severity: { type: 'string' }, limit: { type: 'integer' } } }],
+  ['get_stats', 'Compteurs du CRM : contacts, tâches à traiter, alertes non lues, contrats à échéance, retards de paiement', { type: 'object', properties: {} }],
+  ['list_trackers', 'Lister les suivis de workflows n8n configurés dans le CRM', { type: 'object', properties: {} }],
+  ['list_folders', 'Lister les dossiers de classement des contacts avec le nombre de contacts de chacun', { type: 'object', properties: {} }],
+  ['create_folder', 'Créer un dossier de classement pour organiser les contacts', { type: 'object', properties: { name: { type: 'string', description: 'nom du dossier' } }, required: ['name'] }],
+  ['get_tracker_data', 'Lire les dernières statistiques archivées d\'un suivi de workflow (compteurs, taux de succès, lignes)', { type: 'object', properties: { id: { type: 'integer', description: 'id du suivi' } }, required: ['id'] }],
+];
+const mcpCall = async (name, a = {}) => {
+  const lim = Math.min(200, Math.max(1, parseInt(a.limit, 10) || 20));
+  const trim = c => c && { id: c.id, name: c.name, prenom: c.prenom, email: c.email, phone: c.phone, whatsapp: c.whatsapp, profile: c.profile, vous_etes: c.vous_etes, company: c.company, formation: c.formation, statut: c.statut, commentaire: c.commentaire, date_inscription: c.date_inscription, envois: c.envois, folder_id: c.folder_id, source: c.source, created: c.created };
+  // dossier : accepte un id (folder_id) ou un nom (folder — créé au besoin)
+  const folderOf = async a2 => {
+    if (a2.folder_id) return parseInt(a2.folder_id) || null;
+    const fn = String(a2.folder || a2.dossier || '').trim();
+    if (!fn) return null;
+    const exf = await one('SELECT id FROM folders WHERE lower(name)=lower(?)', fn.slice(0, 80));
+    return exf ? exf.id : (await insert('folders', { name: fn.slice(0, 80) })).id;
+  };
+  switch (name) {
+    case 'list_contacts': {
+      const s2 = String(a.q || '').trim();
+      const w2 = [], p2 = [];
+      if (s2) { w2.push('(name LIKE ? OR prenom LIKE ? OR email LIKE ? OR phone LIKE ? OR whatsapp LIKE ? OR profile LIKE ? OR company LIKE ? OR formation LIKE ? OR commentaire LIKE ?)'); for (let i = 0; i < 9; i++) p2.push('%' + s2 + '%'); }
+      const fid = a.folder_id ? (parseInt(a.folder_id) || 0) : 0;
+      if (fid) { w2.push('folder_id=?'); p2.push(fid); }
+      const rows = await all('SELECT * FROM contacts' + (w2.length ? ' WHERE ' + w2.join(' AND ') : '') + ' ORDER BY id DESC LIMIT ?', ...p2, lim);
+      return { count: rows.length, contacts: rows.map(trim) };
+    }
+    case 'get_contact': {
+      const c = await one('SELECT * FROM contacts WHERE id=?', a.id);
+      if (!c) return { error: 'Contact introuvable' };
+      const [t, al, ct] = await Promise.all([
+        all('SELECT id,title,due,done,created FROM tasks WHERE contact_id=? ORDER BY id DESC LIMIT 20', c.id),
+        all('SELECT id,title,severity,status,created FROM alerts WHERE contact_id=? ORDER BY id DESC LIMIT 20', c.id),
+        all('SELECT id,name,status,premium,expiry FROM contracts WHERE contact_id=? ORDER BY id DESC LIMIT 20', c.id)
+      ]);
+      return { contact: trim(c), tasks: t, alerts: al, contracts: ct };
+    }
+    case 'create_contact': {
+      if (!a.name && !a.email && !a.phone) return { error: 'Au moins un nom, un email ou un téléphone est requis' };
+      const c = await insert('contacts', { name: a.name || a.email || a.phone, prenom: a.prenom, email: a.email, phone: a.phone, whatsapp: a.whatsapp, profile: a.profile, vous_etes: a.vous_etes, company: a.company, formation: a.formation, statut: a.statut || 'Nouveau', commentaire: a.commentaire, date_inscription: a.date_inscription, envois: parseInt(a.envois) || 0, folder_id: await folderOf(a), source: a.source || 'Agent IA', tags: a.tags });
+      await act(c.id, 'Système', 'Contact créé par un agent IA (MCP)');
+      await audit(c.id, 'contacts', c.id, 'création', 'Agent IA (MCP)');
+      await notify({ contact_id: c.id, source: 'system', type: 'lead', severity: 'info', title: 'Nouveau contact (agent IA) : ' + (c.name || ''), message: [c.formation ? 'Formation : ' + c.formation : '', c.company ? 'Entreprise : ' + c.company : ''].filter(Boolean).join(' · '), meta: { contact_id: c.id }, dedupe: 'mcp-lead:' + c.id + ':' + Date.now() });
+      return { ok: 1, contact: trim(c) };
+    }
+    case 'update_contact': {
+      const b = {}; for (const k of ['name', 'prenom', 'email', 'phone', 'whatsapp', 'profile', 'vous_etes', 'company', 'formation', 'statut', 'commentaire', 'date_inscription', 'source', 'tags', 'notes']) if (a[k] !== undefined) b[k] = a[k];
+      if (a.envois !== undefined) b.envois = parseInt(a.envois) || 0;
+      if (a.folder_id !== undefined || a.folder !== undefined || a.dossier !== undefined) b.folder_id = await folderOf(a);
+      if (!Object.keys(b).length) return { error: 'Aucun champ à modifier' };
+      const c = await update('contacts', a.id, b);
+      if (c) await audit(c.id, 'contacts', c.id, 'modification', 'Agent IA (MCP)');
+      return c ? { ok: 1, contact: trim(c) } : { error: 'Contact introuvable' };
+    }
+    case 'add_note': {
+      if (!a.text) return { error: 'text requis' };
+      await act(a.contact_id, a.type || 'Note', String(a.text).slice(0, 2000));
+      await audit(a.contact_id, 'activities', null, 'note', 'Agent IA (MCP) : ' + String(a.text).slice(0, 80));
+      return { ok: 1 };
+    }
+    case 'list_tasks': {
+      const rows = a.contact_id ? await all('SELECT t.*, c.name contact_name FROM tasks t LEFT JOIN contacts c ON c.id=t.contact_id WHERE t.contact_id=? ORDER BY t.id DESC LIMIT ?', a.contact_id, lim) : await all('SELECT t.*, c.name contact_name FROM tasks t LEFT JOIN contacts c ON c.id=t.contact_id ORDER BY t.id DESC LIMIT ?', lim);
+      return { count: rows.length, tasks: rows.map(x => ({ id: x.id, contact_id: x.contact_id, contact: x.contact_name, title: x.title, due: x.due, done: !!x.done })) };
+    }
+    case 'create_task': {
+      if (!a.title) return { error: 'title requis' };
+      const t = await insert('tasks', { contact_id: a.contact_id || null, title: String(a.title).slice(0, 300), due: a.due || null, done: 0 });
+      await audit(a.contact_id || null, 'tasks', t.id, 'création', 'Agent IA (MCP) : ' + t.title);
+      return { ok: 1, task: t };
+    }
+    case 'update_task': {
+      const b = {}; if (a.title !== undefined) b.title = a.title; if (a.due !== undefined) b.due = a.due; if (a.done !== undefined) b.done = a.done ? 1 : 0;
+      if (!Object.keys(b).length) return { error: 'Aucun champ à modifier' };
+      const t = await update('tasks', a.id, b);
+      return t ? { ok: 1, task: t } : { error: 'Tâche introuvable' };
+    }
+    case 'list_contracts': {
+      const rows = a.contact_id ? await all('SELECT c.*, x.name contact_name FROM contracts c LEFT JOIN contacts x ON x.id=c.contact_id WHERE c.contact_id=? ORDER BY c.id DESC LIMIT ?', a.contact_id, lim) : await all('SELECT c.*, x.name contact_name FROM contracts c LEFT JOIN contacts x ON x.id=c.contact_id ORDER BY c.id DESC LIMIT ?', lim);
+      return { count: rows.length, contracts: rows };
+    }
+    case 'list_payments': {
+      const rows = a.contact_id ? await all('SELECT p.*, x.name contact_name FROM payments p LEFT JOIN contacts x ON x.id=p.contact_id WHERE p.contact_id=? ORDER BY p.id DESC LIMIT ?', a.contact_id, lim) : await all('SELECT p.*, x.name contact_name FROM payments p LEFT JOIN contacts x ON x.id=p.contact_id ORDER BY p.id DESC LIMIT ?', lim);
+      return { count: rows.length, payments: rows };
+    }
+    case 'create_alert': {
+      if (!a.title) return { error: 'title requis' };
+      let cid = parseInt(a.contact_id) || null;
+      if (!cid && a.contact_email) { const c = await one('SELECT id FROM contacts WHERE email=?', a.contact_email); cid = c?.id || null; }
+      if (!cid && a.contact_phone) { const c = await one('SELECT id FROM contacts WHERE phone=?', a.contact_phone); cid = c?.id || null; }
+      const d = await notify({ title: String(a.title).slice(0, 200), message: String(a.message || '').slice(0, 2000), severity: ['info', 'warning', 'critical'].includes(a.severity) ? a.severity : 'info', type: a.type || 'workflow', source: 'mcp', contact_id: cid, dedupe: a.dedupe || null, meta: a.meta && typeof a.meta === 'object' ? a.meta : {} });
+      return { ok: 1, alert: d };
+    }
+    case 'list_alerts': {
+      const rows = await all('SELECT a.*, c.name contact_name FROM alerts a LEFT JOIN contacts c ON c.id=a.contact_id WHERE (?1 IS NULL OR a.status=?1) AND (?2 IS NULL OR a.severity=?2) ORDER BY a.id DESC LIMIT ?', a.status || null, a.severity || null, lim);
+      return { count: rows.length, alerts: rows.map(x => ({ ...x, meta: JSON.parse(x.meta || '{}') })) };
+    }
+    case 'list_folders': {
+      const rows = await all('SELECT f.*, (SELECT COUNT(*) FROM contacts c WHERE c.folder_id=f.id) n FROM folders f ORDER BY lower(f.name)');
+      return { count: rows.length, folders: rows };
+    }
+    case 'create_folder': {
+      const nm = String(a.name || '').trim();
+      if (!nm) return { error: 'name requis' };
+      const exf = await one('SELECT id FROM folders WHERE lower(name)=lower(?)', nm.slice(0, 80));
+      if (exf) return { ok: 1, folder: exf, note: 'Dossier déjà existant' };
+      const f = await insert('folders', { name: nm.slice(0, 80) });
+      return { ok: 1, folder: f };
+    }
+    case 'get_stats': {
+      await maybeScan();
+      const [tc, td, au, ce, pl] = await Promise.all([
+        one('SELECT COUNT(*) n FROM contacts'), one('SELECT COUNT(*) n FROM tasks WHERE done=0 AND due IS NOT NULL AND due<=?', todayStr()),
+        unreadCount(), one("SELECT COUNT(*) n FROM contracts WHERE status='actif' AND expiry IS NOT NULL AND expiry<=?", addDays(ALERT_DAYS)),
+        one("SELECT COUNT(*) n FROM payments WHERE status NOT IN ('payé','annulé') AND due IS NOT NULL AND due<?", todayStr())
+      ]);
+      return { contacts: tc.n, tasks_due: td.n, alerts_unread: au, contracts_expiring: ce.n, payments_late: pl.n };
+    }
+    case 'list_trackers': return { count: 0, trackers: await all('SELECT id,name,workflow_id,workflow_name,node,mode,created FROM trackers ORDER BY id DESC') };
+    case 'get_tracker_data': {
+      const t = await one('SELECT id,name,workflow_name FROM trackers WHERE id=?', a.id);
+      if (!t) return { error: 'Suivi introuvable' };
+      const s = await one('SELECT created,total,kpis,rows FROM tracker_snapshots WHERE tracker_id=? ORDER BY id DESC LIMIT 1', a.id);
+      return s ? { tracker: t, snapshot: { created: s.created, total: s.total, kpis: JSON.parse(s.kpis || '{}'), rows: JSON.parse(s.rows || '[]').slice(0, 50) } } : { tracker: t, note: 'Aucun archivage pour le moment : ouvrez ce suivi dans le CRM pour créer le premier.' };
+    }
+    default: return { error: 'Outil inconnu : ' + name };
+  }
+};
+const mcpResp = async m => {
+  if (!m || typeof m !== 'object') return null;
+  const { id, method, params } = m;
+  if (id === undefined || id === null || /^notifications\//.test(method || '')) return null; // notification : pas de réponse
+  try {
+    let out;
+    if (method === 'initialize') out = { protocolVersion: params && params.protocolVersion ? params.protocolVersion : '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'CRM MCP', version: '4.7.0' } };
+    else if (method === 'ping') out = {};
+    else if (method === 'tools/list') out = { tools: MCP_TOOLS.map(([n2, d2, s2]) => ({ name: n2, description: d2, inputSchema: s2 })) };
+    else if (method === 'tools/call') {
+      const n2 = params && params.name, a2 = (params && params.arguments) || {};
+      if (!MCP_TOOLS.some(t => t[0] === n2)) throw Object.assign(new Error('Outil inconnu : ' + n2), { code: -32602 });
+      const data = await mcpCall(n2, a2);
+      out = { content: [{ type: 'text', text: JSON.stringify(data) }] };
+    } else throw Object.assign(new Error('Méthode inconnue : ' + method), { code: -32601 });
+    return { jsonrpc: '2.0', id, result: out };
+  } catch (e2) { return { jsonrpc: '2.0', id: id ?? null, error: { code: e2.code || -32603, message: String(e2.message || e2) } }; }
+};
+
+http.createServer(async (req, res) => {
+  const U = new URL(req.url, 'http://x'), p = U.pathname, q = U.searchParams;
+  const gz = () => (req.headers['accept-encoding'] || '').includes('gzip');
+  const send = (c, d) => {
+    const t = typeof d === 'string' ? d : JSON.stringify(d);
+    const buf = Buffer.from(t);
+    if (gz() && buf.length > 1024) { res.writeHead(c, { 'content-type': 'application/json', 'content-encoding': 'gzip', vary: 'Accept-Encoding' }); return res.end(zlib.gzipSync(buf)); }
+    res.writeHead(c, { 'content-type': 'application/json' }); res.end(buf);
+  };
+  try {
+    if (p === '/' || p === '/index.html') {
+      if (!isAuthed(req, q)) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); return res.end(LOGIN_PAGE()); }
+      const buf = fs.readFileSync(INDEX_FILE);
+      if (gz()) { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-encoding': 'gzip', vary: 'Accept-Encoding', 'cache-control': 'no-cache' }); return res.end(zlib.gzipSync(buf)); }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' }); return res.end(buf);
+    }
+    if (p === '/health') return send(200, { ok: 1, db: DIALECT, redis: !!RC });
+    if (p === '/openapi.json') return send(200, spec(env.PUBLIC_URL || `http://${req.headers.host}`));
+    const fm = p.match(/^\/fonts\/(poppins-latin-(?:400|500|600|700)-normal\.woff2)$/);
+    if (fm) { try { const f = fs.readFileSync('/app/fonts/node_modules/@fontsource/poppins/files/' + fm[1]); res.writeHead(200, { 'content-type': 'font/woff2', 'cache-control': 'public,max-age=31536000,immutable' }); return res.end(f); } catch { return send(404, {}); } }
+    // ----- MCP CRM : connecteur pour agents IA (Claude, ChatGPT, agents n8n, LibreChat…) — POST JSON-RPC 2.0 -----
+    // Authentification : ?token=API_KEY dans l'URL (copiée depuis Paramètres), ou en-tête Authorization: Bearer / x-api-key.
+    if (p === '/mcp') {
+      const tk = q.get('token') || q.get('key') || String(req.headers['x-api-key'] || '').trim() || String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      if (tk !== KEY) return send(401, { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'unauthorized — ajoutez ?token=VOTRE_CLE_API à l\'URL (affichée dans Paramètres → MCP CRM) ou l\'en-tête Authorization: Bearer' } });
+      if (req.method !== 'POST') return send(405, { error: 'Utilisez POST avec du JSON-RPC 2.0 (protocole MCP)' });
+      const body = await readJson(req);
+      const msgs = Array.isArray(body) ? body : [body];
+      const out = (await Promise.all(msgs.map(mcpResp))).filter(Boolean);
+      if (!out.length) { res.writeHead(202); return res.end(); } // notifications seulement
+      return send(200, Array.isArray(body) ? out : out[0]);
+    }
+    if (!p.startsWith('/api/')) return send(404, {});
+    // ----- connexion / déconnexion (accessibles avant la protection API) -----
+    if (p === '/api/auth/login' && req.method === 'POST') {
+      const lb = await readJson(req);
+      if (String(lb.user || '').trim() !== ADMIN_USER || String(lb.pass || '') !== ADMIN_PASS) { await new Promise(r2 => setTimeout(r2, 500)); return send(401, { error: 'Identifiant ou mot de passe incorrect' }); }
+      res.setHeader('Set-Cookie', 'crm_auth=' + makeToken() + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + 30 * 86400);
+      return send(200, { ok: 1 });
+    }
+    if (p === '/api/auth/logout' && req.method === 'POST') { res.setHeader('Set-Cookie', 'crm_auth=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'); return send(200, { ok: 1 }); }
+    // ----- webhook public : réception des contacts depuis un formulaire externe (site web, Google Forms, n8n…) -----
+    // Le lien complet est affiché dans l'onglet Contacts ; le token dans l'URL tient lieu d'authentification.
+    if (p.startsWith('/api/hooks/contact/')) {
+      if (!['POST', 'GET'].includes(req.method)) return send(405, { error: 'POST attendu' });
+      const tok = await hookToken();
+      if (p !== '/api/hooks/contact/' + tok) return send(401, { error: 'Lien invalide (token incorrect) — recopiez le lien affiché dans Contacts.' });
+      let d2 = {};
+      if (req.method === 'GET') { for (const [k, v] of q) d2[k] = v; }
+      else {
+        let raw = ''; for await (const c of req) raw += c;
+        try { d2 = JSON.parse(raw || '{}'); } catch { try { d2 = Object.fromEntries(new URLSearchParams(raw)); } catch { d2 = {}; } }
+      }
+      const nz = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+      const D2 = {}; for (const [k, v] of Object.entries(d2 || {})) D2[nz(k)] = typeof v === 'string' ? v.trim() : v;
+      const pick = (...names) => { for (const n of names) if (D2[n] !== undefined && D2[n] !== '') return D2[n]; return ''; };
+      let name = pick('name', 'full_name', 'fullname', 'nom_complet', 'client', 'prenom_nom');
+      if (!name) { const pr = pick('prenom', 'first_name', 'firstname'), no = pick('last_name', 'lastname', 'nom_de_famille', 'nom'); if ((pr || no) && pr) name = (pr + ' ' + no).trim(); }
+      if (!name) name = pick('nom');
+      if (!name && !pick('email', 'mail', 'phone', 'telephone')) return send(400, { error: 'Champs requis manquants : envoyez au moins un nom, un email ou un telephone.' });
+      // Dossier de classement : si le formulaire envoie « folder » / « dossier » / « liste », le contact est rangé dedans (dossier créé au besoin)
+      const fol = pick('folder', 'dossier', 'dossier_contact', 'contact_folder', 'groupe', 'group', 'liste', 'list', 'categorie', 'category');
+      let fid2 = null;
+      if (fol) {
+        const fn = String(fol).slice(0, 80);
+        const exf = await one('SELECT id FROM folders WHERE lower(name)=lower(?)', fn);
+        fid2 = exf ? exf.id : (await insert('folders', { name: fn })).id;
+      }
+      const nc = await insert('contacts', {
+        name: name || 'Contact formulaire',
+        prenom: pick('prenom', 'first_name', 'firstname'),
+        email: pick('email', 'mail', 'courriel', 'adresse_email'),
+        phone: pick('phone', 'telephone', 'tel', 'mobile', 'portable', 'gsm', 'numero'),
+        whatsapp: pick('whatsapp', 'numero_whatsapp', 'wa', 'wa_number'),
+        profile: pick('profile', 'profil', 'profil_linkedin', 'linkedin', 'portfolio', 'site_web'),
+        vous_etes: pick('vous_etes', 'type_profil', 'type_client', 'statut_profil', 'profil_type'),
+        company: pick('company', 'entreprise', 'societe', 'nom_entreprise', 'organisation', 'raison_sociale'),
+        formation: pick('formation', 'formation_souhaitee', 'formation_souhaite', 'formation_desiree', 'formation_voulue', 'formation_choisie', 'cursus', 'programme', 'training'),
+        statut: pick('statut', 'status') || 'Nouveau',
+        commentaire: pick('commentaire', 'comment', 'comments', 'message', 'description', 'precision', 'remarque', 'info_complementaire', 'informations'),
+        date_inscription: pick('date_inscription', 'date_d_inscription', 'inscription_date', 'date_inscription_contact', 'date') || tsStr(new Date()).slice(0, 10),
+        envois: parseInt(pick('envois', 'nb_envois', 'nombre_envois', 'nombre_d_envois', 'sends')) || 0,
+        folder_id: fid2,
+        source: pick('source', 'origine', 'canal', 'campagne', 'campaign', 'utm_source', 'formulaire') || 'Formulaire web',
+        tags: pick('tags', 'tag'),
+      });
+      await act(nc.id, 'Système', 'Contact reçu via le formulaire web' + (nc.source ? ' (' + nc.source + ')' : ''));
+      await audit(nc.id, 'contacts', nc.id, 'lead', 'Contact reçu depuis le webhook formulaire');
+      await notify({ contact_id: nc.id, source: 'webhook', type: 'lead', severity: 'info', title: 'Nouveau contact : ' + (nc.name || nc.email || nc.phone), message: [nc.formation ? 'Formation : ' + nc.formation : '', nc.company ? 'Entreprise : ' + nc.company : '', fid2 ? 'Dossier : ' + fol : ''].filter(Boolean).join(' · '), meta: { contact_id: nc.id }, dedupe: 'lead:' + nc.id + ':' + Date.now() });
+      return send(200, { ok: 1, id: nc.id });
+    }
+    // ----- webhook public : réception des ALERTES depuis les workflows n8n (le token dans l'URL tient lieu d'authentification) -----
+    // L'adresse complète est affichée dans Paramètres → « Webhook Alertes ». Accepte un objet ou un tableau d'alertes.
+    if (p.startsWith('/api/hooks/alerts/')) {
+      if (!['POST', 'GET'].includes(req.method)) return send(405, { error: 'POST attendu' });
+      const atok = await alertToken();
+      if (p !== '/api/hooks/alerts/' + atok) return send(401, { error: 'Lien invalide (token incorrect) — recopiez l\'adresse affichée dans Paramètres → Webhook Alertes.' });
+      let d2 = {};
+      if (req.method === 'GET') { for (const [k, v] of q) d2[k] = v; }
+      else { let raw = ''; for await (const c of req) raw += c; try { d2 = JSON.parse(raw || '{}'); } catch { try { d2 = Object.fromEntries(new URLSearchParams(raw)); } catch { d2 = {}; } } }
+      const list = Array.isArray(d2) ? d2 : [d2];
+      const nzA = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+      const sevOf = s => { s = String(s || '').toLowerCase(); return /crit|urgent|bloqu|erreur|error|high|echec|\béchec/.test(s) ? 'critical' : /warn|avert|moyen|medium|attent/.test(s) ? 'warning' : 'info'; };
+      const out = [];
+      for (const a of list) {
+        if (!a || typeof a !== 'object' || Array.isArray(a)) continue;
+        const D2 = {}; for (const [k, v] of Object.entries(a)) D2[nzA(k)] = typeof v === 'string' ? v.trim() : v;
+        const pk = (...n) => { for (const x of n) if (D2[x] !== undefined && D2[x] !== '') return D2[x]; return ''; };
+        const msg = String(pk('message', 'msg', 'text', 'description', 'detail', 'details', 'body', 'contenu', 'contenu_alerte'));
+        const title = String(pk('title', 'titre', 'alert', 'subject', 'sujet', 'summary', 'name', 'nom') || msg.slice(0, 90));
+        if (!title) continue;
+        let cid = parseInt(D2.contact_id) || null;
+        if (!cid) { const em = pk('contact_email', 'email', 'mail', 'client_email'); if (em) { const c = await one('SELECT id FROM contacts WHERE email=?', em); cid = c?.id || null; } }
+        if (!cid) { const ph = pk('contact_phone', 'phone', 'telephone', 'tel', 'client_phone'); if (ph) { const c = await one('SELECT id FROM contacts WHERE phone=?', ph); cid = c?.id || null; } }
+        const wf = pk('workflow', 'workflow_name', 'nom_workflow', 'workflow_id', 'node', 'workflow_node');
+        const mta = (a.meta && typeof a.meta === 'object' && !Array.isArray(a.meta)) ? a.meta : ((a.data && typeof a.data === 'object' && !Array.isArray(a.data)) ? a.data : {});
+        if (wf) mta.workflow = wf;
+        const d = await notify({ title: title.slice(0, 200), message: msg.slice(0, 2000), severity: sevOf(pk('severity', 'level', 'niveau', 'gravite', 'priorite', 'priority')), type: pk('type', 'categorie', 'category', 'event_type') || 'workflow', source: 'n8n', contact_id: cid, dedupe: pk('dedupe', 'dedupe_key', 'idempotency_key') || null, meta: mta });
+        if (d) out.push(d.id);
+      }
+      if (!out.length && !list.some(a => a && typeof a === 'object' && !Array.isArray(a))) return send(400, { error: 'Alerte vide — envoyez au moins {"title":"…","message":"…","severity":"critical"}.' });
+      return send(200, { ok: 1, created: out.length });
+    }
+    // Session navigateur (cookie) OU clé API (n8n, LibreChat, scripts)
+    if (!isAuthed(req, q)) return send(401, { error: 'unauthorized' });
+
+    const b = req.method === 'GET' || req.method === 'DELETE' ? {} : await readJson(req);
+    const [, , r, id, sub, sub2] = p.split('/');
+
+    // ----- n8n -----
+    if (r === 'n8n') {
+      try {
+        if (id === 'status') {
+          if (!N8N_BASE || !N8N_KEY) return send(200, { configured: false, base: N8N_BASE, hasKey: !!N8N_KEY });
+          try { await n8n('/workflows', { limit: 1 }); return send(200, { configured: true, ok: true, base: N8N_BASE }); } catch (e) { return send(200, { configured: true, ok: false, base: N8N_BASE, error: e.message }); }
+        }
+        if (id === 'overview') return send(200, await cached('n8n:ov:' + N8N_BASE, TTL, overview));
+        if (id === 'workflows') return send(200, await cached('n8n:wf:' + N8N_BASE, 120, workflowsList));
+        if (id === 'schema') return send(200, await cached('n8n:sc:' + N8N_BASE + ':' + q.get('workflowId'), 60, () => schema(q.get('workflowId'))));
+        if (id === 'nodes') return send(200, await cached('n8n:nd:' + N8N_BASE + ':' + q.get('workflowId'), 60, () => nodeStats(q.get('workflowId'))));
+        if (id === 'summary') return send(200, await cached('n8n:sum:' + N8N_BASE + ':' + q.get('workflowId'), 120, () => wfSummary(q.get('workflowId'))));
+        if (id === 'output') {
+          const wfId = q.get('workflowId');
+          if (!wfId) return send(400, { error: 'workflowId manquant' });
+          return send(200, await cached('n8n:out:' + N8N_BASE + ':' + wfId + ':' + (q.get('node') || ''), 60, () => wfOutput(wfId, q.get('node') || '')));
+        }
+        if (id === 'executions' && !sub) {
+          const lim = Math.min(250, +q.get('limit') || 50);
+          const ex = await cached('n8n:ex:' + N8N_BASE + ':' + q.get('workflowId') + ':' + q.get('status') + ':' + lim, 15, () => pages('/executions', { workflowId: q.get('workflowId'), status: q.get('status'), limit: lim }, lim));
+          return send(200, ex.map(meta));
+        }
+        if (id === 'executions' && sub) {
+          const ex = await n8n('/executions/' + encodeURIComponent(sub), { includeData: 'true' });
+          const rd = runData(ex) || {}; const nodes = {};
+          for (const name of Object.keys(rd)) { const items = nodeItems(rd, name); nodes[name] = { count: items.length, items: items.slice(0, 100), error: (rd[name].find(x => x.error) || {}).error?.message || null }; }
+          return send(200, { ...meta(ex), error: execError(ex), nodes, hasData: !!runData(ex) });
+        }
+        return send(404, {});
+      } catch (e) { return send(e.code || 500, { error: e.message }); }
+    }
+
+    // ----- trackers (onglets de suivi n8n) + archivages -----
+    if (r === 'trackers' && id && sub === 'data' && req.method === 'GET') {
+      const t = await one('SELECT * FROM trackers WHERE id=?', id); if (!t) return send(404, { error: 'introuvable' });
+      try {
+        const force = q.get('force') === '1';
+        const last = await one('SELECT id,created FROM tracker_snapshots WHERE tracker_id=? ORDER BY id DESC LIMIT 1', t.id);
+        const age = last ? snapAge(last.created) : Infinity;
+        // Snapshot du jour : servi instantanément ; s'il date de plus de 45 s, n8n est re-interrogé en arrière-plan
+        if (!force && last && age < 864e5) {
+          if (age > 45e3 && !TB.has(t.id)) {
+            TB.add(t.id);
+            trackerData(t).then(d => saveSnapshot(t, d)).catch(() => {}).finally(() => TB.delete(t.id));
+          }
+          const s = await one('SELECT * FROM tracker_snapshots WHERE tracker_id=? AND id=?', t.id, last.id);
+          return send(200, { kpis: JSON.parse(s.kpis || '{}'), cols: JSON.parse(s.cols || '[]'), rows: JSON.parse(s.rows || '[]'), total: s.total, aggs: JSON.parse(s.aggs || '[]'), days: JSON.parse(s.days || '[]'), archived: false });
+        }
+        const d = await trackerData(t);
+        await saveSnapshot(t, d);
+        d.archived = true;
+        return send(200, d);
+      } catch (e) { return send(e.code || 500, { error: e.message }); }
+    }
+    if (r === 'trackers' && id && sub === 'snapshots' && req.method === 'GET' && !sub2) {
+      const l = await all('SELECT id,created,kpis,total FROM tracker_snapshots WHERE tracker_id=? ORDER BY id DESC LIMIT 40', id);
+      return send(200, l.map(x => ({ id: x.id, created: x.created, total: x.total, kpis: JSON.parse(x.kpis || '{}') })));
+    }
+    if (r === 'trackers' && id && sub === 'snapshots' && req.method === 'GET' && sub2) {
+      const s = await one('SELECT * FROM tracker_snapshots WHERE tracker_id=? AND id=?', id, sub2);
+      if (!s) return send(404, { error: 'introuvable' });
+      return send(200, { id: s.id, created: s.created, total: s.total, kpis: JSON.parse(s.kpis || '{}'), days: JSON.parse(s.days || '[]'), aggs: JSON.parse(s.aggs || '[]'), cols: JSON.parse(s.cols || '[]'), rows: JSON.parse(s.rows || '[]') });
+    }
+    if (r === 'trackers' && id && sub === 'snapshots' && req.method === 'DELETE' && sub2) {
+      await run('DELETE FROM tracker_snapshots WHERE tracker_id=? AND id=?', id, sub2);
+      return send(200, { ok: 1 });
+    }
+
+    // ----- alertes & notifications (remplacent les opportunités) -----
+    if (r === 'alerts') {
+      if (req.method === 'GET') {
+        await maybeScan();
+        const st = q.get('status'), sv = q.get('severity');
+        const rows = await all('SELECT a.*, c.name contact_name FROM alerts a LEFT JOIN contacts c ON c.id=a.contact_id WHERE (?1 IS NULL OR a.status=?1) AND (?2 IS NULL OR a.severity=?2) ORDER BY a.id DESC LIMIT 300', st, sv);
+        return send(200, rows.map(x => ({ ...x, meta: JSON.parse(x.meta || '{}') })));
+      }
+      if (req.method === 'POST' && id === 'read-all') { await run("UPDATE alerts SET status='read' WHERE status='unread'"); return send(200, { ok: 1 }); }
+      if (req.method === 'POST') { const d = await notify(b); return send(200, d); }
+      if (req.method === 'PUT' && id) { const d = await update('alerts', id, { status: b.status }); return send(200, d); }
+      if (req.method === 'DELETE' && id) { await run('DELETE FROM alerts WHERE id=?', id); return send(200, { ok: 1 }); }
+    }
+    if (r === 'notifications' && req.method === 'GET') {
+      await maybeScan();
+      const count = await unreadCount();
+      const items = await all('SELECT a.*, c.name contact_name FROM alerts a LEFT JOIN contacts c ON c.id=a.contact_id WHERE a.status=\'unread\' ORDER BY a.id DESC LIMIT 12');
+      return send(200, { count, items: items.map(x => ({ ...x, meta: JSON.parse(x.meta || '{}') })) });
+    }
+    // Webhook entrant : les workflows n8n poussent leurs alertes ici
+    if (r === 'hooks' && req.method === 'POST') {
+      const list = Array.isArray(b) ? b : [b];
+      const out = [];
+      for (const a of list) {
+        if (!a || !a.title) { out.push({ error: 'title requis' }); continue; }
+        let cid = a.contact_id || null;
+        if (!cid && a.contact_email) { const c = await one('SELECT id FROM contacts WHERE email=?', a.contact_email); cid = c?.id || null; }
+        if (!cid && a.contact_phone) { const c = await one('SELECT id FROM contacts WHERE phone=?', a.contact_phone); cid = c?.id || null; }
+        const d = await notify({ title: a.title, message: a.message, severity: a.severity, type: a.type || 'workflow', source: 'n8n', contact_id: cid, dedupe: a.dedupe, meta: a.meta });
+        if (d) out.push(d);
+      }
+      return send(200, { ok: 1, created: out.length, alerts: out });
+    }
+    if (r === 'audit' && req.method === 'GET') return send(200, await all('SELECT a.*, c.name contact_name FROM audit_log a LEFT JOIN contacts c ON c.id=a.contact_id ORDER BY a.id DESC LIMIT ?', Math.min(200, +q.get('limit') || 30)));
+
+    // ----- contacts : historique complet -----
+    if (r === 'contacts' && id && sub === 'history' && req.method === 'GET') {
+      const c = await one('SELECT * FROM contacts WHERE id=?', id); if (!c) return send(404, { error: 'introuvable' });
+      const [acts, tks, als, ctr, pms, aud] = await Promise.all([
+        all('SELECT id,type,text,created FROM activities WHERE contact_id=? ORDER BY id DESC LIMIT 300', id),
+        all('SELECT id,title,due,done,created FROM tasks WHERE contact_id=? ORDER BY id DESC LIMIT 200', id),
+        all("SELECT id,type,severity,title,message,status,created FROM alerts WHERE contact_id=? ORDER BY id DESC LIMIT 200", id),
+        all('SELECT id,name,type,insurer,premium,expiry,status FROM contracts WHERE contact_id=? ORDER BY id DESC LIMIT 100', id),
+        all('SELECT id,label,amount,due,paid_at,status,method FROM payments WHERE contact_id=? ORDER BY id DESC LIMIT 200', id),
+        all('SELECT id,entity,entity_id,action,detail,created FROM audit_log WHERE contact_id=? ORDER BY id DESC LIMIT 400', id)
+      ]);
+      return send(200, { contact: c, activities: acts, tasks: tks, alerts: als, contracts: ctr, payments: pms, audit: aud });
+    }
+
+    // ----- dossiers de contacts : classement des clients par dossier (créer / renommer / supprimer) -----
+    // Supprimer un dossier ne supprime JAMAIS les contacts : ils repassent simplement « sans dossier ».
+    if (r === 'folders') {
+      // GROUP BY standard : identique sur SQLite et PostgreSQL (la sous-requête corrélée posait
+      // problème sur certains moteurs) ; compte les contacts de chaque dossier.
+      if (req.method === 'GET' && !id) return send(200, await all('SELECT f.id, f.name, f.created, COUNT(c.id) n FROM folders f LEFT JOIN contacts c ON c.folder_id=f.id GROUP BY f.id, f.name, f.created ORDER BY lower(f.name)'));
+      if (req.method === 'POST' && !id) {
+        const nm = String(b.name || '').trim();
+        if (!nm) return send(400, { error: 'Nom du dossier requis' });
+        const exf = await one('SELECT id FROM folders WHERE lower(name)=lower(?)', nm);
+        if (exf) return send(200, exf);
+        const f = await insert('folders', { name: nm.slice(0, 80) });
+        emit('folder.created', f);
+        return send(200, f);
+      }
+      if (req.method === 'PUT' && id) {
+        const nm = String(b.name || '').trim();
+        if (!nm) return send(400, { error: 'Nom du dossier requis' });
+        const f = await update('folders', id, { name: nm.slice(0, 80) });
+        emit('folder.updated', f);
+        return send(200, f);
+      }
+      if (req.method === 'DELETE' && id) {
+        await run('UPDATE contacts SET folder_id=NULL WHERE folder_id=?', id);
+        await run('DELETE FROM folders WHERE id=?', id);
+        emit('folder.deleted', { id });
+        return send(200, { ok: 1 });
+      }
+    }
+
+    // ----- déplacement groupé de contacts : cocher 1, 10 ou tous, puis les ranger dans un dossier -----
+    // POST /api/contacts/move  { ids: [1,2,3], folder_id: 5 }  — folder_id null (ou absent) = « Sans dossier »
+    if (r === 'contacts' && id === 'move' && req.method === 'POST') {
+      const ids = (Array.isArray(b.ids) ? b.ids : []).map(x => parseInt(x, 10)).filter(x => x > 0);
+      if (!ids.length) return send(400, { error: 'Aucun contact coché — cochez au moins un contact dans le tableau.' });
+      const f = b.folder_id ? parseInt(b.folder_id, 10) || null : null;
+      let detail = ids.length + ' contact(s) → sans dossier';
+      if (f) {
+        const fo = await one('SELECT name FROM folders WHERE id=?', f);
+        if (!fo) return send(400, { error: 'Dossier introuvable — actualisez la page.' });
+        detail = ids.length + ' contact(s) → dossier « ' + fo.name + ' »';
+      }
+      await run(`UPDATE contacts SET folder_id=? WHERE id IN (${ids.map(() => '?').join(',')})`, f, ...ids);
+      await audit(null, 'contacts', f || 0, 'déplacement groupé', detail);
+      emit('contacts.moved', { ids, folder_id: f });
+      return send(200, { ok: 1, moved: ids.length });
+    }
+
+    // ----- suppression groupée : cochez 1, 10 ou tous les contacts puis supprimez en un clic -----
+    // POST /api/contacts/delete  { ids: [1,2,3] }  — l'interface demande toujours une confirmation.
+    if (r === 'contacts' && id === 'delete' && req.method === 'POST') {
+      const ids = (Array.isArray(b.ids) ? b.ids : []).map(x => parseInt(x, 10)).filter(x => x > 0);
+      if (!ids.length) return send(400, { error: 'Aucun contact coché — cochez au moins un contact dans le tableau.' });
+      await run(`DELETE FROM contacts WHERE id IN (${ids.map(() => '?').join(',')})`, ...ids);
+      await audit(null, 'contacts', 0, 'suppression groupée', ids.length + ' contact(s) supprimé(s)');
+      emit('contacts.deleted', { ids });
+      return send(200, { ok: 1, deleted: ids.length });
+    }
+
+    // ----- v4.6 : IMPORT FAÇON GOOGLE SHEETS — fichier CSV, copier-coller ou feuille partagée -----
+    // 1) POST /api/contacts/import/fetch  { url }  → récupère une feuille Google Sheets partagée
+    //    « Tout le monde avec le lien » via l'export CSV public de Google (gviz) et renvoie son contenu.
+    // 2) POST /api/contacts/import  { headers, rows, mapping, folder_id|folder_name, dup }
+    //    → crée le dossier au besoin, les colonnes personnalisées pour les en-têtes non standard
+    //    (mappées « custom », max 25/dossier), puis les contacts ; doublons (même email ou téléphone) ignorés.
+    if (r === 'contacts' && id === 'import') {
+      if (sub === 'fetch' && req.method === 'POST') {
+        const u = String((b && b.url) || '').trim();
+        const m = u.match(/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+        if (!m) return send(400, { error: "Adresse Google Sheets invalide — collez l'adresse d'une feuille (docs.google.com/spreadsheets/d/…)." });
+        const gid = (u.match(/[#&?]gid=(\d+)/) || [])[1] || '';
+        const gv = 'https://docs.google.com/spreadsheets/d/' + m[1] + '/gviz/tq?tqx=out:csv' + (gid ? '&gid=' + gid : '');
+        let csv = '';
+        try {
+          const rr = await fetch(gv, { signal: AbortSignal.timeout(25000), headers: { accept: 'text/csv,*/*' } });
+          if (!rr.ok) throw new Error(rr.status === 404 ? 'feuille introuvable' : 'HTTP ' + rr.status);
+          csv = await rr.text();
+        } catch (e) {
+          return send(400, { error: "Impossible de lire la feuille (" + (e.message || e) + "). Partagez-la « Tout le monde avec le lien » dans Google Sheets, puis réessayez — ou exportez-la en CSV." });
+        }
+        if (csv.length > 8e6) return send(400, { error: 'Feuille trop volumineuse (max ~8 Mo) — exportez-la en CSV et importez le fichier.' });
+        let name = 'Google Sheets';
+        try {
+          const hr = await fetch('https://docs.google.com/spreadsheets/d/' + m[1] + '/htmlview', { signal: AbortSignal.timeout(15000) });
+          if (hr.ok) {
+            const tm = (await hr.text()).match(/<title>([^<]*)<\/title>/i);
+            if (tm) name = tm[1].replace(/\s*-\s*Google\s+\S{1,30}\s*$/i, '').trim() || name;
+          }
+        } catch {}
+        return send(200, { ok: 1, name: name.slice(0, 80), csv });
+      }
+      if (req.method === 'POST') {
+        const headers = Array.isArray(b.headers) ? b.headers.map(h => String(h || '').trim()) : [];
+        const rowsIn = Array.isArray(b.rows) ? b.rows.slice(0, 5000) : [];
+        const mapping = b.mapping && typeof b.mapping === 'object' && !Array.isArray(b.mapping) ? b.mapping : {};
+        if (!headers.length || !rowsIn.length) return send(400, { error: "Rien à importer — vérifiez le fichier ou les données collées." });
+        // Dossier cible : existant (folder_id) ou créé à la volée d'après son nom
+        let fid = parseInt(b.folder_id, 10) || null;
+        if (!fid) {
+          const nm = String(b.folder_name || '').trim().slice(0, 80);
+          if (nm) {
+            const exf = await one('SELECT id FROM folders WHERE lower(name)=lower(?)', nm);
+            fid = exf ? exf.id : (await insert('folders', { name: nm })).id;
+          }
+        }
+        // Colonnes personnalisées : créées pour les en-têtes mappés « custom » (max 25 par dossier,
+        // même règle que l'ajout manuel). Sans dossier ciblé ou au-delà de 25 : l'en-tête est ignoré.
+        const cols = fid ? await all('SELECT * FROM contact_columns WHERE folder_id=? ORDER BY position,id', fid) : [];
+        const colByL = new Map(cols.map(c => [String(c.name || '').toLowerCase(), c]));
+        let colMade = 0, colSkip = 0;
+        for (const h of headers) {
+          if (!h || mapping[h] !== 'custom') continue;
+          const k = h.toLowerCase();
+          if (colByL.has(k)) continue;
+          if (!fid || cols.length >= 25) { mapping[h] = ''; colSkip++; continue; }
+          const rr = await run('INSERT INTO contact_columns(folder_id,name,position) VALUES(?,?,?)', fid, h.slice(0, 60), cols.length);
+          const c = await one('SELECT * FROM contact_columns WHERE id=?', rr.lastInsertRowid);
+          if (c) { cols.push(c); colByL.set(k, c); colMade++; } else { mapping[h] = ''; colSkip++; }
+        }
+        // Contacts : mapping en-tête → champ standard / colonne personnalisée ; doublons ignorés
+        let made = 0, dup = 0, vide = 0;
+        for (const row of rowsIn) {
+          const o = {}, cd = {};
+          for (let i = 0; i < headers.length; i++) {
+            const h = headers[i]; if (!h) continue;
+            const v = String((row || [])[i] ?? '').trim().slice(0, 800);
+            if (!v) continue;
+            const m = mapping[h];
+            if (m === 'custom') { const c = colByL.get(h.toLowerCase()); if (c) cd[String(c.id)] = v.slice(0, 500); }
+            else if (m && F.contacts.includes(m) && m !== 'folder_id' && m !== 'custom_data') {
+              if (m === 'envois') { const n = parseInt(v, 10); o.envois = isNaN(n) ? 0 : n; }
+              else if (m === 'date_inscription') o.date_inscription = nDate(v);
+              else o[m] = v.slice(0, 500);
+            }
+          }
+          if (!o.name && !o.email && !o.phone && !Object.keys(cd).length) { vide++; continue; }
+          if (String(b.dup ?? 'skip') !== 'create') {
+            const du = (o.email && (await one('SELECT id FROM contacts WHERE lower(email)=lower(?)', o.email))) || (o.phone && (await one('SELECT id FROM contacts WHERE phone=?', o.phone)));
+            if (du) { dup++; continue; }
+          }
+          if (fid) o.folder_id = fid;
+          o.custom_data = JSON.stringify(cd);
+          await insert('contacts', o);
+          made++;
+        }
+        const folName = fid ? ((await one('SELECT name FROM folders WHERE id=?', fid)) || {}).name || '' : '';
+        await audit(null, 'contacts', fid || 0, 'import', made + ' contact(s) importé(s)' + (folName ? ' dans « ' + folName + ' »' : '') + (dup ? ' · ' + dup + ' doublon(s) ignoré(s)' : '') + (colMade ? ' · ' + colMade + ' colonne(s) créée(s)' : ''));
+        emit('contacts.imported', { created: made, duplicates: dup, folder_id: fid, columns: colMade });
+        return send(200, { ok: 1, created: made, duplicates: dup, vides: vide, folder_id: fid, folder_name: folName, columns_created: colMade, columns_ignored: colSkip });
+      }
+    }
+
+    // ----- colonnes personnalisées du tableau contacts (façon Google Sheets) -----
+    // Chaque dossier possède ses propres colonnes : GET liste, POST crée, PUT renomme,
+    // DELETE supprime (les contacts et les autres colonnes ne sont pas touchés).
+    // GET    /api/contacts/columns?folder_id=5
+    // POST   /api/contacts/columns        { folder_id: 5, name: 'Avancement' }
+    // PUT    /api/contacts/columns/12     { name: 'Nouveau nom' }
+    // DELETE /api/contacts/columns/12
+    if (r === 'contacts' && id === 'columns') {
+      if (req.method === 'GET' && !sub) {
+        const fNum = parseInt(q.get('folder_id'), 10);
+        return send(200, fNum > 0
+          ? await all('SELECT * FROM contact_columns WHERE folder_id=? ORDER BY position, id', fNum)
+          : await all('SELECT * FROM contact_columns ORDER BY folder_id, position, id'));
+      }
+      if (req.method === 'POST' && !sub) {
+        const nm = String(b.name || '').trim().slice(0, 60);
+        const f = parseInt(b.folder_id, 10) || null;
+        if (!nm) return send(400, { error: 'Nom de colonne requis' });
+        if (!f) return send(400, { error: "Les colonnes personnalisées sont propres à chaque dossier — ouvrez d'abord un dossier, puis ajoutez la colonne." });
+        const ex = await one('SELECT id FROM contact_columns WHERE folder_id=? AND lower(name)=lower(?)', f, nm);
+        if (ex) return send(400, { error: 'Une colonne « ' + nm + ' » existe déjà dans ce dossier.' });
+        const nb = await one('SELECT COUNT(*) n FROM contact_columns WHERE folder_id=?', f);
+        if ((nb.n || 0) >= 25) return send(400, { error: 'Maximum 25 colonnes personnalisées par dossier.' });
+        const rr = await run('INSERT INTO contact_columns(folder_id,name,position) VALUES(?,?,?)', f, nm, nb.n || 0);
+        const col = await one('SELECT * FROM contact_columns WHERE id=?', rr.lastInsertRowid);
+        await audit(null, 'contacts', f, 'colonne ajoutée', 'Colonne « ' + nm + ' » ajoutée au dossier');
+        emit('contact_columns.created', col);
+        return send(200, col);
+      }
+      if (req.method === 'PUT' && sub) {
+        const nm = String(b.name || '').trim().slice(0, 60);
+        if (!nm) return send(400, { error: 'Nom de colonne requis' });
+        const ex = await one('SELECT id FROM contact_columns WHERE folder_id=(SELECT folder_id FROM contact_columns WHERE id=?) AND lower(name)=lower(?) AND id<>?', sub, nm, sub);
+        if (ex) return send(400, { error: 'Une colonne « ' + nm + ' » existe déjà dans ce dossier.' });
+        await run('UPDATE contact_columns SET name=? WHERE id=?', nm, sub);
+        const col = await one('SELECT * FROM contact_columns WHERE id=?', sub);
+        await audit(null, 'contacts', col ? col.folder_id : null, 'colonne renommée', 'Colonne renommée « ' + nm + ' »');
+        return send(200, col || { ok: 1 });
+      }
+      if (req.method === 'DELETE' && sub) {
+        const col = await one('SELECT * FROM contact_columns WHERE id=?', sub);
+        await run('DELETE FROM contact_columns WHERE id=?', sub);
+        if (col) await audit(null, 'contacts', col.folder_id, 'colonne supprimée', 'Colonne « ' + col.name + ' » supprimée');
+        emit('contact_columns.deleted', { id: sub });
+        return send(200, { ok: 1 });
+      }
+    }
+
+    // ----- CRUD générique -----
+    if (F[r]) {
+      if (req.method === 'GET') {
+        if (r === 'contacts') {
+          if (id) return send(200, (await one('SELECT * FROM contacts WHERE id=?', id)) || {});
+          const w = [], A2 = [];
+          const s2 = (q.get('q') || '').trim();
+          if (s2) {
+            w.push('(name LIKE ? OR prenom LIKE ? OR email LIKE ? OR phone LIKE ? OR whatsapp LIKE ? OR profile LIKE ? OR vous_etes LIKE ? OR company LIKE ? OR formation LIKE ? OR commentaire LIKE ?)');
+            for (let i = 0; i < 10; i++) A2.push('%' + s2 + '%');
+          }
+          const fNum = parseInt(q.get('folder_id'), 10);
+          if (fNum > 0) { w.push('folder_id=?'); A2.push(fNum); }
+          return send(200, await all('SELECT * FROM contacts' + (w.length ? ' WHERE ' + w.join(' AND ') : '') + ' ORDER BY id DESC', ...A2));
+        }
+        if (id) return send(200, (await one(`SELECT * FROM ${r} WHERE id=?`, id)) || {});
+        // Liste Tâches / Contrats / Paiements : requête sans paramètre numéroté et id filtre
+        // strictement numérique — une valeur vide ou non numérique (ex. ?contact_id=) ne fait
+        // plus planter PostgreSQL (« invalid input syntax for integer ») ni l'affichage côté CRM.
+        if (HAS.includes(r)) {
+          const cNum = parseInt(q.get('contact_id'), 10);
+          const rows = cNum > 0
+            ? await all(`SELECT t.*, c.name contact_name FROM ${r} t LEFT JOIN contacts c ON c.id=t.contact_id WHERE t.contact_id=? ORDER BY t.id DESC`, cNum)
+            : await all(`SELECT t.*, c.name contact_name FROM ${r} t LEFT JOIN contacts c ON c.id=t.contact_id ORDER BY t.id DESC`);
+          return send(200, rows);
+        }
+        return send(200, await all(`SELECT * FROM ${r} ORDER BY id DESC`));
+      }
+      if (req.method === 'POST') {
+        const d = await insert(r, b);
+        const cid = d.contact_id || (r === 'contacts' ? d.id : null);
+        await audit(cid, r, d.id, 'création', d.name || d.title || d.label || (d.type ? d.type + ' · ' : '') + (d.text || ''));
+        emit(r + '.created', d);
+        return send(200, d);
+      }
+      if (req.method === 'PUT' && id) {
+        const d = await update(r, id, b);
+        const cid = d.contact_id || (r === 'contacts' ? d.id : null);
+        await audit(cid, r, d.id, 'modification', d.name || d.title || d.label || (d.type ? d.type + ' · ' : '') + (d.text || ''));
+        emit(r + '.updated', d);
+        return send(200, d);
+      }
+      if (req.method === 'DELETE' && id) {
+        const old = await one(`SELECT * FROM ${r} WHERE id=?`, id);
+        await run(`DELETE FROM ${r} WHERE id=?`, id);
+        if (r === 'trackers') await run('DELETE FROM tracker_snapshots WHERE tracker_id=?', id); // supprimer un suivi efface aussi ses archivages
+        if (old) await audit(old.contact_id || (r === 'contacts' ? old.id : null), r, id, 'suppression', old.name || old.title || old.label || old.text || '');
+        emit(r + '.deleted', { id });
+        return send(200, { ok: 1 });
+      }
+    }
+    if (r === 'leads' && req.method === 'POST') {
+      let c = (b.email && await one('SELECT * FROM contacts WHERE email=?', b.email)) || (b.phone && await one('SELECT * FROM contacts WHERE phone=?', b.phone));
+      c = c ? await update('contacts', c.id, b) : await insert('contacts', b);
+      await act(c.id, 'Système', 'Lead reçu' + (b.source ? ' via ' + b.source : ''));
+      await audit(c.id, 'contacts', c.id, 'lead', 'Lead reçu' + (b.source ? ' via ' + b.source : ''));
+      await notify({ contact_id: c.id, source: 'system', type: 'lead', severity: 'info', title: 'Nouveau lead : ' + (c.name || c.email || c.phone), message: b.source ? 'Source : ' + b.source : '', meta: { contact_id: c.id }, dedupe: 'lead:' + c.id + ':' + Date.now() });
+      emit('lead.created', { contact: c });
+      return send(200, { contact: c });
+    }
+    if (r === 'webhook_log') {
+      if (req.method === 'GET') return send(200, await all('SELECT id,event,status,created FROM webhook_log ORDER BY id DESC LIMIT 100'));
+      if (id === 'test') { await emit('test', { ok: 1 }); return send(200, { ok: 1 }); }
+      if (sub === 'retry') { const w = await one('SELECT * FROM webhook_log WHERE id=?', id); if (!w) return send(404, {}); const st = HOOK ? await post(w.payload) : 'non configuré'; await run('UPDATE webhook_log SET status=? WHERE id=?', st, id); return send(200, { status: st }); }
+    }
+    // ----- réglages sauvegardés (consignes du chatbot, adresse du chatbot) + régénération du lien formulaire -----
+    if (r === 'settings') {
+      if (req.method === 'GET') return send(200, Object.fromEntries((await all('SELECT key,value FROM settings')).map(x => [x.key, x.value])));
+      if (id === 'hook-token' && req.method === 'POST') { const t = crypto.randomBytes(16).toString('hex'); await setSetting('contact_hook_token', t); return send(200, { ok: 1, token: t }); }
+      if (id === 'alert-token' && req.method === 'POST') { const t = crypto.randomBytes(16).toString('hex'); await setSetting('alert_hook_token', t); return send(200, { ok: 1, token: t }); }
+      if (req.method === 'POST') {
+        for (const [k, v] of Object.entries(b)) if (['bot_consignes', 'bot_webhook_url'].includes(k)) await setSetting(k, String(v ?? '').slice(0, 30000));
+        return send(200, { ok: 1 });
+      }
+    }
+    // Envoyer les consignes au chatbot (webhook configuré ici ou variable CHAT_WEBHOOK_URL)
+    if (r === 'chatbot' && id === 'push' && req.method === 'POST') {
+      const url = (await getSetting('bot_webhook_url')) || process.env.CHAT_WEBHOOK_URL || '';
+      if (!url) return send(400, { error: 'Aucune adresse de chatbot : renseignez le champ « Connexion du chatbot » ou la variable CHAT_WEBHOOK_URL dans Coolify' });
+      const consignes = (await getSetting('bot_consignes')) || '';
+      let st = 'ok';
+      try { const x2 = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'consignes', consignes, at: new Date().toISOString() }), signal: AbortSignal.timeout(15000), ...DISPATCH }); st = x2.ok ? 'ok' : 'erreur ' + x2.status; } catch { st = 'échec'; }
+      await run('INSERT INTO webhook_log(event,status,payload) VALUES(?,?,?)', 'chatbot.consignes', st, JSON.stringify({ consignes: consignes.slice(0, 500) }));
+      return send(200, { ok: st === 'ok', status: st });
+    }
+    if (r === 'stats' && req.method === 'GET') {
+      await maybeScan();
+      const [tc, td, au, ce, pl] = await Promise.all([
+        one('SELECT COUNT(*) n FROM contacts'), one('SELECT COUNT(*) n FROM tasks WHERE done=0 AND due IS NOT NULL AND due<=?', todayStr()),
+        unreadCount(), one("SELECT COUNT(*) n FROM contracts WHERE status='actif' AND expiry IS NOT NULL AND expiry<=?", addDays(ALERT_DAYS)),
+        one("SELECT COUNT(*) n FROM payments WHERE status NOT IN ('payé','annulé') AND due IS NOT NULL AND due<?", todayStr())
+      ]);
+      return send(200, { contacts: tc.n, tasks_due: td.n, alerts_unread: au, contracts_expiring: ce.n, payments_late: pl.n });
+    }
+    if (r === 'branding' && req.method === 'POST') {
+      const set = async (k, v) => { if (v === '') await run('DELETE FROM settings WHERE key=?', k); else await run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', k, v); };
+      if (b.logo !== undefined) { const v = String(b.logo || '').trim(); if (v.length > 400000) return send(400, { error: 'Logo trop lourd (max ~300 Ko) : utilisez une URL ou une image plus petite.' }); await set('logo', v); }
+      if (b.company !== undefined) await set('company', String(b.company || '').trim());
+      return send(200, { ok: 1 });
+    }
+    if (r === 'config') {
+      const hook = process.env.CHAT_WEBHOOK_URL;
+      const agents = (env.AGENTS || '').split(';').map(x => x.trim()).filter(Boolean).map(x => { const i = x.indexOf('='); return i < 0 ? { name: 'Assistant', id: x } : { name: x.slice(0, i).trim() || 'Assistant', id: x.slice(i + 1).trim() }; });
+      const a = !agents.length && hook ? [{ name: 'Assistant', id: 'default' }] : agents;
+      const S = Object.fromEntries((await all('SELECT key,value FROM settings')).map(x => [x.key, x.value]));
+      const tok = await hookToken();
+      const atok = await alertToken();
+      const origin = (env.PUBLIC_URL || '').replace(/\/+$/, '') || 'http://' + (req.headers.host || 'localhost:' + PORT);
+      return send(200, { company: S.company || env.COMPANY || 'Mon entreprise', logo: S.logo || LOGO, librechat: env.LIBRECHAT_URL || '', hook: !!HOOK, chat: !!(hook || (env.LIBRECHAT_URL && env.LIBRECHAT_API_KEY)), n8n: !!(N8N_BASE && N8N_KEY), agents: a, alertDays: ALERT_DAYS, db: { type: DIALECT, redis: !!RC }, contactHookUrl: origin + '/api/hooks/contact/' + tok, alertsHookUrl: origin + '/api/hooks/alerts/' + atok, mcpUrl: origin + '/mcp?token=' + encodeURIComponent(KEY), apiBase: origin, apiKey: KEY, botUrl: S.bot_webhook_url || hook || '' });
+    }
+    // Liste des conversations IA (fiche client + onglet Mémoire IA)
+    if (r === 'chat' && id === 'sessions' && req.method === 'GET') {
+      const rows = await all("SELECT agent, session, COUNT(*) AS n, MAX(id) AS mx, MAX(created) AS last, (SELECT content FROM chat_messages p WHERE p.agent=c.agent AND p.session=c.session ORDER BY p.id DESC LIMIT 1) AS preview FROM chat_messages c GROUP BY agent, session ORDER BY mx DESC LIMIT 200");
+      return send(200, rows);
+    }
+    if (r === 'chat' && id === 'history') {
+      const agent = q.get('agent') || b.agent || 'default';
+      if (req.method === 'GET') { const rows = await hist(agent, await resolve(agent, q.get('session')), Math.min(1000, +q.get('limit') || 200)); return send(200, rows); }
+      if (req.method === 'POST') {
+        const s = await resolve(agent, b.session || 'main'); const list = Array.isArray(b.messages) ? b.messages : [b]; let n = 0;
+        for (const m of list) if (['user', 'assistant'].includes(m.role) && typeof m.content === 'string' && m.content) { await addMsg(agent, s, m.role, m.content); n++; }
+        return n ? send(200, { ok: 1, saved: n, session: s }) : send(400, { error: 'role et content requis' });
+      }
+      if (req.method === 'DELETE') { await run('DELETE FROM chat_messages WHERE agent=? AND session=?', agent, await resolve(agent, q.get('session') || 'main')); return send(200, { ok: 1 }); }
+    }
+    if (r === 'chat' && req.method === 'POST') {
+      const agent = String(b.agent || 'default'), session = String(b.session || 'main');
+      const msgs = Array.isArray(b.messages) ? b.messages : []; const lm = msgs[msgs.length - 1];
+      if (lm && lm.role === 'user' && lm.content) await addMsg(agent, session, 'user', lm.content);
+      const ctx = (await hist(agent, session, LIMIT)).map(({ role, content }) => ({ role, content }));
+      const consignes = (await getSetting('bot_consignes')) || '';
+      const wh = process.env.CHAT_WEBHOOK_URL;
+      if (wh) {
+        // Webhook n8n : réponse complète en un bloc (le workflow exécute sa logique puis répond)
+        const x = await fetch(wh, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ agent, session, messages: ctx, message: lm?.content, consignes }), signal: AbortSignal.timeout(180000), ...DISPATCH });
+        const t = await x.text(); let j; try { j = JSON.parse(t); } catch { j = { reply: t }; }
+        if (!x.ok) return send(502, { error: 'n8n ' + x.status + ' — vérifie que le workflow est actif (URL Production)' });
+        const reply = String(j.reply ?? j.output ?? j.text ?? j.message ?? '');
+        if (reply) await addMsg(agent, session, 'assistant', reply);
+        return send(200, { reply, session });
+      }
+      const base = (env.LIBRECHAT_URL || '').replace(/\/$/, ''), k = env.LIBRECHAT_API_KEY;
+      if (!base || !k) return send(400, { error: 'CHAT_WEBHOOK_URL (ou LIBRECHAT_URL et LIBRECHAT_API_KEY) manquant' });
+      // LibreChat : streaming SSE — le texte arrive au fil de la génération (latence perçue minimale)
+      const ctx2 = consignes ? [{ role: 'system', content: consignes }, ...ctx] : ctx;
+      let x;
+      try { x = await fetch(base + '/api/agents/v1/chat/completions', { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + k }, body: JSON.stringify({ model: agent, messages: ctx2, stream: true }), signal: AbortSignal.timeout(180000), ...DISPATCH }); }
+      catch (e) { return send(502, { error: 'LibreChat injoignable (' + (e.cause?.code || e.message) + ')' }); }
+      if (!x.ok) { const j = await x.json().catch(() => ({})); return send(502, { error: (j.error && (j.error.message || j.error)) || 'LibreChat ' + x.status }); }
+      const ct = x.headers.get('content-type') || '';
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      const push = o => res.write('data: ' + JSON.stringify(o) + '\n\n');
+      let full = '';
+      if (ct.includes('text/event-stream')) {
+        const reader = x.body.getReader(); const dec = new TextDecoder(); let buf = '';
+        for (;;) {
+          const { done, value } = await reader.read(); if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const lines = buf.split('\n'); buf = lines.pop();
+          for (const line of lines) {
+            const t = line.trim(); if (!t.startsWith('data:')) continue;
+            const pl = t.slice(5).trim(); if (pl === '[DONE]') continue;
+            try { const j = JSON.parse(pl); const d = j.choices?.[0]?.delta?.content ?? j.delta?.content ?? j.delta ?? (typeof j.content === 'string' ? j.content : ''); if (d) { full += d; push({ delta: d }); } } catch {}
+          }
+        }
+      } else {
+        const j = await x.json().catch(() => ({}));
+        full = String(j.choices?.[0]?.message?.content || j.message?.content || '');
+        if (full) push({ delta: full });
+      }
+      if (full) await addMsg(agent, session, 'assistant', full);
+      push({ done: true, reply: full, session });
+      return res.end();
+    }
+    if (r === 'export') return send(200, Object.assign(Object.fromEntries(await Promise.all(Object.keys(F).map(async t => [t, await all(`SELECT * FROM ${t}`)]))), { alerts: await all('SELECT * FROM alerts'), chat: await all('SELECT id,agent,session,role,created FROM chat_messages'), settings: await all('SELECT * FROM settings'), snapshots: await all('SELECT id,tracker_id,created,total FROM tracker_snapshots ORDER BY id DESC LIMIT 500') }));
+    send(404, {});
+  } catch (e) { console.error(p, req.method, e.message); if (!res.headersSent) send(500, { error: String(e.message || e) }); }
+}).listen(PORT, async () => console.log('CRM v4.7 on ' + PORT + ' | db: ' + DIALECT + (RC ? ' + redis' : '') + ' | n8n: ' + (N8N_BASE && N8N_KEY ? N8N_BASE : 'non configuré') + ' | connexion : ' + ADMIN_USER + ' | MCP : /mcp | webhook formulaire : ' + (await hookToken()).slice(0, 6) + '… | webhook alertes : ' + (await alertToken()).slice(0, 6) + '…'));
+
+
+// Préchauffage du cache n8n : le tableau de bord et la liste des workflows répondent instantanément
+if (N8N_BASE && N8N_KEY) {
+  const warm = async () => {
+    try { await cached('n8n:ov:' + N8N_BASE, TTL, overview); } catch {}
+    try { await cached('n8n:wf:' + N8N_BASE, 120, workflowsList); } catch {}
+  };
+  setTimeout(warm, 1500);
+  setInterval(warm, 45000);
+}
